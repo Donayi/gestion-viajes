@@ -1,5 +1,4 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps_auth import require_admin
@@ -8,9 +7,11 @@ from app.crud.crud_trailers import (
     create_trailer,
     delete_trailer,
     get_trailer_by_id,
+    get_trailer_by_id_for_update,
     get_trailer_by_numero_economico,
     get_trailer_by_placas,
     get_trailers,
+    trailer_has_references,
     update_trailer,
 )
 from app.schemas.trailer import (
@@ -109,19 +110,23 @@ def delete_existing_trailer(
     db: Session = Depends(get_db),
     _=Depends(require_admin),
 ):
-    db_trailer = get_trailer_by_id(db, trailer_id)
-    if not db_trailer:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Trailer no encontrado",
-        )
-
     try:
+        db_trailer = get_trailer_by_id_for_update(db, trailer_id)
+        if db_trailer is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Trailer no encontrado",
+            )
+        if trailer_has_references(db, trailer_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No se puede eliminar el tráiler porque tiene registros vinculados",
+            )
         delete_trailer(db, db_trailer)
-    except IntegrityError as exc:
+        db.commit()
+    except Exception:
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="No se puede eliminar el tráiler porque está ligado a viajes existentes",
-        ) from exc
+        # Unexpected database failures retain the existing unhandled-error path;
+        # never label an arbitrary IntegrityError as a linked-trailer conflict.
+        raise
     return None

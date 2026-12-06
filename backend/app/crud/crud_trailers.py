@@ -1,5 +1,8 @@
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.models.models import Trailer
+from app.models.models import (
+    AsignacionViaje, Documento, EventoOperativoViaje, Mantenimiento, Trailer, Viaje,
+)
 from app.schemas.trailer import TrailerCreate, TrailerUpdate
 
 
@@ -53,6 +56,23 @@ def update_trailer(db: Session, db_trailer: Trailer, trailer_in: TrailerUpdate) 
     return db_trailer
 
 
+def get_trailer_by_id_for_update(db: Session, trailer_id: int) -> Trailer | None:
+    # FOR UPDATE conflicts with the KEY SHARE lock taken by PostgreSQL FK
+    # checks. Keep this lock through reference checks and the final commit.
+    return db.execute(
+        select(Trailer).where(Trailer.id_trailer == trailer_id).with_for_update(of=Trailer)
+    ).scalar_one_or_none()
+
+
+def trailer_has_references(db: Session, trailer_id: int) -> bool:
+    # No active/status filters: historical references are protected too.
+    return any(db.scalar(select(select(column).where(column == trailer_id).exists())) for column in (
+        Viaje.id_trailer_actual, AsignacionViaje.id_trailer,
+        EventoOperativoViaje.id_trailer, Documento.id_trailer, Mantenimiento.id_trailer,
+    ))
+
+
 def delete_trailer(db: Session, db_trailer: Trailer) -> None:
-    db.delete(db_trailer)
-    db.commit()
+    # Caller owns the lock and transaction. Core DELETE deliberately bypasses
+    # ORM relationship nullification; the real NO ACTION FKs remain the backstop.
+    db.execute(Trailer.__table__.delete().where(Trailer.id_trailer == db_trailer.id_trailer))
