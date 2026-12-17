@@ -40,8 +40,7 @@ def create_trailer(db: Session, trailer_in: TrailerCreate) -> Trailer:
         activo=trailer_in.activo,
     )
     db.add(db_trailer)
-    db.commit()
-    db.refresh(db_trailer)
+    db.flush()
     return db_trailer
 
 
@@ -51,8 +50,7 @@ def update_trailer(db: Session, db_trailer: Trailer, trailer_in: TrailerUpdate) 
     for field, value in update_data.items():
         setattr(db_trailer, field, value)
 
-    db.commit()
-    db.refresh(db_trailer)
+    db.flush()
     return db_trailer
 
 
@@ -61,6 +59,7 @@ def get_trailer_by_id_for_update(db: Session, trailer_id: int) -> Trailer | None
     # checks. Keep this lock through reference checks and the final commit.
     return db.execute(
         select(Trailer).where(Trailer.id_trailer == trailer_id).with_for_update(of=Trailer)
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
 
 

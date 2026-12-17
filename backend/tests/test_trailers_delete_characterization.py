@@ -28,11 +28,20 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api import routes_trailers
+from app.bootstrap import schema_bootstrap
+from app.core.config import settings
+from app.crud import crud_bitacora
+from app.schemas.audit_context import AuditContext
+from app.schemas.bitacora import ActorBitacora
+from app.schemas.trailer import TrailerCreate, TrailerUpdate
+from app.services.audit_engine import AuditEngine
+from app.services.audit_errors import FailureAuditRecordingError
+from fastapi import HTTPException
 from app.core.security import create_access_token
 from app.db.deps import get_db
 from app.models.models import (
     ArchivoStorage, AsignacionViaje, CatalogoEstatusViaje, Cliente, Documento,
-    EventoOperativoViaje, Mantenimiento, Rol, TipoDocumento, Trailer, Usuario, Viaje,
+    BitacoraEvento, EventoOperativoViaje, Mantenimiento, Rol, TipoDocumento, Trailer, Usuario, Viaje,
 )
 
 
@@ -63,7 +72,7 @@ CASES = [
 
 
 @pytest.fixture
-def delete_environment(persistent_test_engine):
+def delete_environment(persistent_test_engine, monkeypatch):
     """Track exact owned PKs, including when setup or an assertion fails."""
     with persistent_test_engine.connect() as connection:
         version = int(connection.exec_driver_sql("SHOW server_version_num").scalar_one())
@@ -91,6 +100,21 @@ def delete_environment(persistent_test_engine):
             assert fk["child_columns"] == fk["parent_columns"] == 1
             assert fk["parent_column"] == "id_trailer"
     factory = sessionmaker(bind=persistent_test_engine, autoflush=False)
+    with persistent_test_engine.begin() as connection:
+        schema_bootstrap._install_bitacora_immutability(connection)
+    monkeypatch.setattr(settings, "audit_enabled", True)
+    independent = []
+
+    def independent_factory():
+        session = factory()
+        independent.append(session)
+        return session
+
+    audit_engine = AuditEngine(
+        config=SimpleNamespace(audit_enabled=True, audit_max_json_bytes=8192),
+        session_factory=independent_factory,
+    )
+    monkeypatch.setattr(routes_trailers, "_audit_engine", lambda: audit_engine)
     owned = []
 
     def add(session, obj):
@@ -106,10 +130,12 @@ def delete_environment(persistent_test_engine):
         yield SimpleNamespace(
             engine=persistent_test_engine, factory=factory, add=add,
             owned=owned, prefix="td_" + uuid4().hex, foreign_keys=foreign_keys,
+            audit_engine=audit_engine, independent=independent,
         )
     finally:
         # Reverse insertion order respects dependencies. IDs remain usable even
         # when the endpoint nullifies FK values or deletes the target row.
+        # Bitacora rows are append-only and deliberately retained, like Roles.
         with persistent_test_engine.begin() as cleanup:
             for table, identifier in reversed(owned):
                 pk = next(iter(table.primary_key.columns))
@@ -327,6 +353,407 @@ def test_delete_trailer_regression(
         for key in before["rows"]:
             if key != f"trailers:{trailer_id}":
                 assert after["rows"][key] == before["rows"][key]
+
+
+@pytest.fixture
+def audit_case(delete_environment):
+    env = delete_environment
+    trailer_id, actor_id, _ = _prepare(env, "ninguna", None, None)
+    with env.factory() as setup:
+        trailer = setup.get(Trailer, trailer_id)
+        trailer.anio = 2020
+        trailer.marca = "private-brand"
+        setup.commit()
+        actor = setup.get(Usuario, actor_id)
+        context = AuditContext(
+            request_id=uuid4(), correlation_id=uuid4(),
+            actor=ActorBitacora(tipo="USUARIO", usuario_id=actor_id,
+                               username_snapshot=actor.username, nombre_snapshot="Synthetic DELETE",
+                               rol_snapshot=actor.rol.nombre),
+            metodo_http="PUT", ruta_http="/trailers/{trailer_id}",
+        )
+
+    def call(operation, db, payload=None):
+        if operation == "create":
+            return routes_trailers.create_new_trailer(
+                TrailerCreate(**(payload or {
+                    "numero_economico": env.prefix + "_new", "placas": env.prefix + "_new",
+                    "anio": 2024, "poliza_seguro": "private-policy",
+                })), db=db, audit_context=context,
+            )
+        if operation == "update":
+            return routes_trailers.update_existing_trailer(
+                trailer_id, TrailerUpdate(**({"anio": 2024} if payload is None else payload)),
+                db=db, audit_context=context,
+            )
+        return routes_trailers.delete_existing_trailer(trailer_id, db=db, audit_context=context)
+
+    try:
+        yield SimpleNamespace(env=env, trailer_id=trailer_id, actor_id=actor_id, context=context, call=call)
+    finally:
+        # Also catch an INSERT that committed but whose response was uncertain.
+        with env.factory() as reader:
+            created = reader.scalar(select(Trailer.id_trailer).where(
+                Trailer.numero_economico == env.prefix + "_new",
+            ))
+        if created is not None:
+            env.owned.append((Trailer.__table__, created))
+
+
+def _audit_rows(case):
+    with case.env.factory() as reader:
+        return reader.execute(select(BitacoraEvento.__table__).where(
+            BitacoraEvento.usuario_id == case.actor_id,
+            BitacoraEvento.modulo == "TRAILERS",
+        ).order_by(BitacoraEvento.ocurrido_at, BitacoraEvento.id_evento)).mappings().all()
+
+
+def _business_rows(case):
+    with case.env.factory() as reader:
+        return reader.execute(select(Trailer.__table__).where(
+            Trailer.numero_economico.in_([case.env.prefix, case.env.prefix + "_new"]),
+        ).order_by(Trailer.id_trailer)).mappings().all()
+
+
+@pytest.mark.parametrize("operation,status,action", [
+    ("create", 201, "TRAILER_CREADO"), ("update", 200, "TRAILER_ACTUALIZADO"),
+    ("delete", 204, "TRAILER_ELIMINADO"),
+])
+def test_trailer_audit_http_success_one_joint_commit(app, audit_case, monkeypatch, operation, status, action):
+    case = audit_case
+    commits, captured = [], []
+    real_create = crud_bitacora.create_bitacora_evento
+
+    def capture(db, payload):
+        assert commits == []
+        transaction = db.get_transaction()
+        result = real_create(db, payload)
+        assert db.get_transaction() is transaction
+        # An independent reader must not see the uncommitted event.
+        assert _audit_rows(case) == []
+        captured.append(result.id_evento)
+        return result
+
+    monkeypatch.setattr(crud_bitacora, "create_bitacora_evento", capture)
+    headers = {"Authorization": "Bearer " + create_access_token({"sub": str(case.actor_id)})}
+    with _http_client(app, case.env, commits=commits) as client:
+        if operation == "create":
+            response = client.post("/trailers/", headers=headers, json={
+                "numero_economico": case.env.prefix + "_new", "placas": case.env.prefix + "_new",
+                "poliza_seguro": "private-policy", "anio": 2024,
+            })
+        elif operation == "update":
+            response = client.put(f"/trailers/{case.trailer_id}", headers=headers, json={
+                "anio": None, "activo": False, "numero_serie": "private-serial",
+            })
+        else:
+            response = client.delete(f"/trailers/{case.trailer_id}", headers=headers)
+    assert response.status_code == status
+    assert commits == [True]
+    assert case.env.independent == []
+    rows = _audit_rows(case)
+    assert len(rows) == 1 and rows[0]["id_evento"] == captured[0]
+    row = rows[0]
+    assert (row["categoria"], row["modulo"], row["entidad_tipo"], row["accion"], row["resultado"]) == (
+        "FUNCIONAL", "TRAILERS", "TRAILER", action, "EXITOSO",
+    )
+    assert row["usuario_id"] == case.actor_id
+    assert row["request_id"] is not None
+    assert row["correlation_id"] is None
+    assert row["error_codigo"] is None and row["error_mensaje"] is None
+    payloads = repr((row["valores_anteriores"], row["valores_posteriores"], row["datos_evento"]))
+    assert "private-" not in payloads and case.env.prefix not in payloads
+    if operation == "create":
+        assert row["entidad_id"] == str(response.json()["id_trailer"])
+        assert row["valores_anteriores"] is None
+        assert row["valores_posteriores"] == {"activo": True, "anio": 2024}
+        assert row["datos_evento"] == {"campos_modificados": ["numero_economico", "placas", "poliza_seguro"]}
+        assert len(_business_rows(case)) == 2
+    elif operation == "update":
+        assert row["entidad_id"] == str(case.trailer_id)
+        assert row["valores_anteriores"] == {"activo": True, "anio": 2020}
+        assert row["valores_posteriores"] == {"activo": False, "anio": None}
+        assert row["datos_evento"] == {"campos_modificados": ["numero_serie"]}
+        assert _business_rows(case)[0]["numero_serie"] == "private-serial"
+    else:
+        assert response.content == b"" and _business_rows(case) == []
+        assert row["entidad_id"] == str(case.trailer_id)
+        assert row["valores_anteriores"] == {"activo": True, "anio": 2020}
+        assert row["valores_posteriores"] is None and row["datos_evento"] is None
+
+
+@pytest.mark.parametrize("payload", [{"marca": "private-new"}, {"marca": None}])
+def test_excluded_values_still_produce_update_event(audit_case, payload):
+    case = audit_case
+    with case.env.factory() as db:
+        case.call("update", db, payload)
+    rows = _audit_rows(case)
+    assert len(rows) == 1
+    assert rows[0]["accion"] == "TRAILER_ACTUALIZADO"
+    assert rows[0]["valores_anteriores"] == rows[0]["valores_posteriores"] == {}
+    assert rows[0]["datos_evento"] == {"campos_modificados": ["marca"]}
+    assert _business_rows(case)[0]["marca"] == payload["marca"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("payload", [{}, {"activo": True}, {"anio": 2020}, {"modelo": None}, {"extra": "private"}])
+def test_trailer_noop_without_flush_commit_or_event(audit_case, monkeypatch, enabled, payload):
+    case = audit_case
+    case.env.audit_engine.enabled = enabled
+    before = _business_rows(case)
+    monkeypatch.setattr(case.env.audit_engine, "operation", lambda *a, **k: pytest.fail("No-op opened audit"))
+    with case.env.factory() as db:
+        monkeypatch.setattr(db, "flush", lambda *a, **k: pytest.fail("No-op flushed"))
+        monkeypatch.setattr(db, "commit", lambda: pytest.fail("No-op committed"))
+        result = case.call("update", db, payload)
+        assert result.id_trailer == case.trailer_id
+    assert _business_rows(case) == before and _audit_rows(case) == []
+
+
+def _fail_audit_fk(monkeypatch):
+    real_create = crud_bitacora.create_bitacora_evento
+
+    def fail(db, payload):
+        return real_create(db, payload.model_copy(update={"evento_relacionado_id": uuid4()}))
+
+    monkeypatch.setattr(crud_bitacora, "create_bitacora_evento", fail)
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "delete"])
+def test_real_audit_failure_rolls_back_trailer(audit_case, monkeypatch, operation):
+    case = audit_case
+    before = _business_rows(case)
+    _fail_audit_fk(monkeypatch)
+    with case.env.factory() as db:
+        with pytest.raises(HTTPException) as caught:
+            case.call(operation, db)
+        assert caught.value.status_code == 500
+        integrity = caught.value.__cause__.__cause__
+        assert isinstance(integrity, IntegrityError)
+        assert integrity.orig.sqlstate == "23503"
+        assert integrity.orig.diag.table_name == "bitacora_eventos"
+        assert db.is_active and not db.in_transaction()
+    assert _business_rows(case) == before
+    assert _audit_rows(case) == [] and case.env.independent == []
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "delete"])
+def test_trailer_required_disabled_prevents_mutation(audit_case, operation):
+    case = audit_case
+    case.env.audit_engine.enabled = False
+    before = _business_rows(case)
+    with case.env.factory() as db:
+        with pytest.raises(HTTPException) as caught:
+            case.call(operation, db)
+        assert caught.value.status_code == 503
+        assert caught.value.detail == "La operación requiere auditoría habilitada"
+        assert not db.in_transaction()
+    assert _business_rows(case) == before and _audit_rows(case) == []
+
+
+@pytest.mark.parametrize("operation", ["create", "update", "delete"])
+@pytest.mark.parametrize("committed", [True, False])
+def test_trailer_uncertain_commit_never_emits_failed(audit_case, monkeypatch, operation, committed):
+    case = audit_case
+    before = _business_rows(case)
+    with case.env.factory() as db:
+        real_commit = db.commit
+
+        def uncertain():
+            if committed:
+                real_commit()
+            raise RuntimeError("synthetic lost commit acknowledgement")
+
+        monkeypatch.setattr(db, "commit", uncertain)
+        with pytest.raises(HTTPException) as caught:
+            case.call(operation, db)
+        assert caught.value.status_code == 500
+        assert caught.value.detail == "No fue posible confirmar la operación de tráiler"
+        assert not db.in_transaction()
+    rows = _audit_rows(case)
+    assert case.env.independent == []
+    if committed:
+        assert len(rows) == 1 and rows[0]["resultado"] == "EXITOSO"
+        assert _business_rows(case) != before
+    else:
+        assert rows == [] and _business_rows(case) == before
+
+
+@pytest.mark.parametrize("audit_fails", [False, True])
+def test_linked_rejection_independent_persists_or_reports_500(app, audit_case, monkeypatch, audit_fails):
+    case = audit_case
+    with case.env.factory() as setup:
+        case.env.add(setup, Mantenimiento(
+            entidad_tipo="TRAILER", id_trailer=case.trailer_id, tipo_mantenimiento="PREVENTIVO",
+            estatus="CERRADO", descripcion="private-related-description",
+        ))
+        setup.commit()
+    with case.env.engine.connect() as reader:
+        before, _ = _snapshot(reader, case.env, case.trailer_id)
+    if audit_fails:
+        _fail_audit_fk(monkeypatch)
+    with _http_client(app, case.env) as client:
+        response = client.delete(f"/trailers/{case.trailer_id}", headers={
+            "Authorization": "Bearer " + create_access_token({"sub": str(case.actor_id)}),
+        })
+    assert len(case.env.independent) == 1
+    with case.env.engine.connect() as reader:
+        after, _ = _snapshot(reader, case.env, case.trailer_id)
+    assert after == before
+    rows = _audit_rows(case)
+    if audit_fails:
+        assert response.status_code == 500
+        assert response.json() == {"detail": "No fue posible registrar el rechazo de la operación de tráiler"}
+        assert rows == []
+    else:
+        assert response.status_code == 409 and response.json() == {"detail": CONFLICT}
+        assert len(rows) == 1
+        row = rows[0]
+        assert (row["accion"], row["resultado"], row["error_codigo"]) == (
+            "TRAILER_ELIMINADO", "RECHAZADO", "TRAILER_REGISTROS_VINCULADOS",
+        )
+        assert row["valores_anteriores"] is None and row["valores_posteriores"] is None
+        assert row["datos_evento"] is None and row["error_mensaje"] is None
+
+
+def test_rejection_failure_preserves_engine_exception_contract(audit_case, monkeypatch):
+    case = audit_case
+    with case.env.factory() as setup:
+        case.env.add(setup, Mantenimiento(
+            entidad_tipo="TRAILER", id_trailer=case.trailer_id, tipo_mantenimiento="PREVENTIVO",
+            estatus="ABIERTO", descripcion="Synthetic",
+        ))
+        setup.commit()
+    _fail_audit_fk(monkeypatch)
+    with case.env.factory() as functional:
+        with pytest.raises(HTTPException) as caught:
+            case.call("delete", functional)
+        assert caught.value.status_code == 500
+        assert isinstance(caught.value.__cause__, FailureAuditRecordingError)
+        assert case.env.independent[0] is not functional
+        assert functional.is_active and not functional.in_transaction()
+    assert _audit_rows(case) == []
+
+
+@pytest.mark.parametrize("requested", [2020, 2021])
+def test_locked_update_refreshes_preloaded_values_before_noop(audit_case, requested):
+    case = audit_case
+    with case.env.factory() as functional:
+        stale = functional.get(Trailer, case.trailer_id)
+        assert stale.anio == 2020
+        with case.env.factory() as other:
+            other.get(Trailer, case.trailer_id).anio = 2021
+            other.commit()
+        assert stale.anio == 2020
+        result = case.call("update", functional, {"anio": requested})
+        assert result.anio == requested
+    rows = _audit_rows(case)
+    if requested == 2021:
+        assert rows == []
+    else:
+        assert len(rows) == 1
+        assert rows[0]["valores_anteriores"] == {"anio": 2021}
+        assert rows[0]["valores_posteriores"] == {"anio": 2020}
+
+
+def test_activation_and_deactivation_are_updates(audit_case):
+    case = audit_case
+    for active in (False, True):
+        with case.env.factory() as db:
+            case.call("update", db, {"activo": active})
+        assert _business_rows(case)[0]["activo"] is active
+    rows = _audit_rows(case)
+    assert len(rows) == 2
+    assert all(row["accion"] == "TRAILER_ACTUALIZADO" for row in rows)
+    assert [(row["valores_anteriores"], row["valores_posteriores"]) for row in rows] == [
+        ({"activo": True}, {"activo": False}), ({"activo": False}, {"activo": True}),
+    ]
+
+
+@pytest.mark.parametrize("field", ["numero_economico", "placas", "activo"])
+def test_explicit_null_not_null_is_not_noop_or_failed_event(audit_case, field):
+    case = audit_case
+    before = _business_rows(case)
+    with case.env.factory() as db:
+        with pytest.raises(HTTPException) as caught:
+            case.call("update", db, {field: None})
+        assert caught.value.status_code == 500
+        assert caught.value.__cause__.orig.sqlstate == "23502"
+        assert caught.value.__cause__.orig.diag.column_name == field
+    assert _business_rows(case) == before and _audit_rows(case) == []
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_http_exclusions_have_no_events(app, audit_case, monkeypatch, enabled):
+    case = audit_case
+    case.env.audit_engine.enabled = enabled
+    monkeypatch.setattr(settings, "audit_enabled", enabled)
+    with case.env.factory() as setup:
+        duplicate_id = case.env.add(setup, Trailer(
+            numero_economico=case.env.prefix + "_duplicate", placas=case.env.prefix + "_duplicate",
+        ))
+        setup.commit()
+    before = _business_rows(case)
+    headers = {"Authorization": "Bearer " + create_access_token({"sub": str(case.actor_id)})}
+    with _http_client(app, case.env) as client:
+        assert client.get("/trailers/", headers=headers).status_code == 200
+        assert client.get(f"/trailers/{case.trailer_id}", headers=headers).status_code == 200
+        assert client.put(f"/trailers/{case.trailer_id}", headers=headers, json={}).status_code == 200
+        assert client.post("/trailers/", headers=headers, json={
+            "numero_economico": case.env.prefix, "placas": "another",
+        }).status_code == 400
+        assert client.post("/trailers/", headers=headers, json={
+            "numero_economico": "another", "placas": case.env.prefix,
+        }).status_code == 400
+        for field in ("numero_economico", "placas"):
+            assert client.put(f"/trailers/{case.trailer_id}", headers=headers, json={
+                field: case.env.prefix + "_duplicate",
+            }).status_code == 400
+        assert client.post("/trailers/", headers=headers, json={}).status_code == 422
+        assert client.put(f"/trailers/{case.trailer_id}", headers=headers, json={"anio": "invalid"}).status_code == 422
+        for method in (client.put, client.delete):
+            kwargs = {"json": {"activo": False}} if method == client.put else {}
+            response = method("/trailers/-1", headers=headers, **kwargs)
+            assert response.status_code == 404
+            assert response.json() == {"detail": "Trailer no encontrado"}
+        assert client.delete(f"/trailers/{case.trailer_id}").status_code == 401
+        with case.env.factory() as setup:
+            setup.get(Usuario, case.actor_id).activo = False
+            setup.commit()
+        assert client.delete(f"/trailers/{case.trailer_id}", headers=headers).status_code == 403
+        with case.env.factory() as setup:
+            actor = setup.get(Usuario, case.actor_id)
+            actor.activo = True
+            actor.rol.nombre = "CUSTOM_" + uuid4().hex
+            setup.commit()
+        for method, url, kwargs in (
+            (client.post, "/trailers/", {"json": {"numero_economico": "x", "placas": "y"}}),
+            (client.put, f"/trailers/{case.trailer_id}", {"json": {"activo": False}}),
+            (client.delete, f"/trailers/{case.trailer_id}", {}),
+        ):
+            assert method(url, headers=headers, **kwargs).status_code == 403
+    assert duplicate_id != case.trailer_id
+    assert _business_rows(case) == before and _audit_rows(case) == []
+
+
+def test_disabled_linked_rejection_preserves_roles_convention(app, audit_case, monkeypatch):
+    case = audit_case
+    case.env.audit_engine.enabled = False
+    monkeypatch.setattr(settings, "audit_enabled", False)
+    with case.env.factory() as setup:
+        case.env.add(setup, Mantenimiento(
+            entidad_tipo="TRAILER", id_trailer=case.trailer_id, tipo_mantenimiento="PREVENTIVO",
+            estatus="CANCELADO", descripcion="Synthetic",
+        ))
+        setup.commit()
+    before = _business_rows(case)
+    with _http_client(app, case.env) as client:
+        response = client.delete(f"/trailers/{case.trailer_id}", headers={
+            "Authorization": "Bearer " + create_access_token({"sub": str(case.actor_id)}),
+        })
+    assert response.status_code == 409 and response.json() == {"detail": CONFLICT}
+    assert _business_rows(case) == before and _audit_rows(case) == []
+    assert case.env.independent == []
 
 
 def _timeouts(db):
