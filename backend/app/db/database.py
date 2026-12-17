@@ -3,11 +3,16 @@ from sqlalchemy.orm import sessionmaker
 from app.core.config import settings
 
 
-engine = create_engine(
-    settings.database_url,
-    echo=True,
-    future=True,
-)
+def _create_engine(url: str):
+    return create_engine(
+        url,
+        echo=False,
+        hide_parameters=True,
+        future=True,
+    )
+
+
+engine = _create_engine(settings.database_url)
 
 SessionLocal = sessionmaker(
     autocommit=False,
