@@ -1,6 +1,7 @@
 from datetime import datetime
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.security import create_access_token
@@ -124,11 +125,16 @@ def test_create_viaje_contract(app, monkeypatch):
         lambda db, user_id: _build_user(user_id=user_id, role="ADMIN"),
     )
     monkeypatch.setattr(routes_viajes, "cliente_exists", lambda db, cliente_id: True)
-    monkeypatch.setattr(routes_viajes, "create_viaje", lambda db, viaje_in, created_by=None: _viaje_record())
+
+    def crear(db, viaje_in, *, created_by):
+        assert created_by == 1
+        return _viaje_record()
+
+    monkeypatch.setattr(routes_viajes, "create_viaje", crear)
     client = TestClient(app)
 
     response = client.post(
-        "/viajes/?created_by=1",
+        "/viajes/?created_by=99",
         json={
             "id_cliente": 1,
             "lugar_inicio": "Patio Saltillo",
@@ -144,7 +150,8 @@ def test_create_viaje_contract(app, monkeypatch):
     assert response.json()["folio"] == "VJ-2026-0001"
 
 
-def test_asignar_viaje_contract(app, monkeypatch):
+@pytest.mark.parametrize("ruta, codigo", [("asignar", 200), ("asignaciones", 201), ("reasignar", 200)])
+def test_asignar_viaje_contract(app, monkeypatch, ruta, codigo):
     from app.api import deps_auth, routes_viajes
 
     _override_db(app)
@@ -157,16 +164,23 @@ def test_asignar_viaje_contract(app, monkeypatch):
     monkeypatch.setattr(routes_viajes, "operador_exists", lambda db, operador_id: True)
     monkeypatch.setattr(routes_viajes, "trailer_exists", lambda db, trailer_id: True)
     monkeypatch.setattr(routes_viajes, "caja_exists", lambda db, caja_id: True)
-    monkeypatch.setattr(routes_viajes, "create_asignacion_viaje", lambda db, db_viaje, asignacion_in: _asignacion_record())
+
+    def asignar(db, db_viaje, asignacion_in, *, created_by):
+        assert created_by == 1
+        assert asignacion_in.id_operador == 10
+        return _asignacion_record()
+
+    funcion = "reasignar_viaje" if ruta == "reasignar" else "create_asignacion_viaje"
+    monkeypatch.setattr(routes_viajes, funcion, asignar)
     client = TestClient(app)
 
     response = client.post(
-        "/viajes/1/asignar",
+        f"/viajes/1/{ruta}",
         json={
             "id_operador": 10,
             "id_trailer": 20,
             "id_caja": 30,
-            "created_by": 1,
+            "created_by": 99,
             "motivo": "Asignacion inicial",
             "comentario": "Contrato de prueba",
         },
@@ -175,7 +189,7 @@ def test_asignar_viaje_contract(app, monkeypatch):
 
     app.dependency_overrides.clear()
 
-    assert response.status_code == 200
+    assert response.status_code == codigo
     assert response.json()["id_asignacion"] == 100
 
 
@@ -238,18 +252,19 @@ def test_cambiar_estatus_contract(app, monkeypatch):
             clave="CARGANDO",
         ),
     )
-    monkeypatch.setattr(
-        routes_viajes,
-        "cambiar_estatus_viaje",
-        lambda db, db_viaje, cambio_in: _viaje_record(),
-    )
+
+    def cambiar(db, db_viaje, cambio_in, *, changed_by):
+        assert changed_by == 2
+        return _viaje_record()
+
+    monkeypatch.setattr(routes_viajes, "cambiar_estatus_viaje", cambiar)
     client = TestClient(app)
 
     response = client.post(
         "/viajes/1/cambiar-estatus",
         json={
             "id_estatus_destino": 2,
-            "changed_by": 2,
+            "changed_by": 99,
             "comentario": "Cambio de contrato",
         },
         headers=_auth_headers(user_id=2, username="OperadorUno", role="OPERADOR", operator_id=10),
@@ -411,17 +426,18 @@ def test_cancelar_viaje_contract(app, monkeypatch):
         lambda db, user_id: _build_user(user_id=user_id, role="ADMIN"),
     )
     monkeypatch.setattr(routes_viajes, "get_viaje_by_id", lambda db, viaje_id: _viaje_model())
-    monkeypatch.setattr(
-        routes_viajes,
-        "cancelar_viaje",
-        lambda db, db_viaje, changed_by=None, comentario=None: _viaje_record(),
-    )
+
+    def cancelar(db, db_viaje, *, changed_by, comentario):
+        assert changed_by == 1
+        return _viaje_record()
+
+    monkeypatch.setattr(routes_viajes, "cancelar_viaje", cancelar)
     client = TestClient(app)
 
     response = client.post(
         "/viajes/1/cancelar",
         json={
-            "changed_by": 1,
+            "changed_by": 99,
             "comentario": "Cancelado por pruebas",
         },
         headers=_auth_headers(user_id=1, username="AdminGeneral", role="ADMIN"),

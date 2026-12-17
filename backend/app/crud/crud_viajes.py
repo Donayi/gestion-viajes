@@ -1570,9 +1570,10 @@ def create_viaje(db: Session, viaje_in: ViajeCreate, created_by: int | None = No
     raise ValueError("No fue posible generar un folio interno único para el viaje. Intenta de nuevo.")
 
 
-def update_viaje(db: Session, db_viaje: Viaje, viaje_in: ViajeUpdate) -> Viaje:
+def update_viaje(db: Session, db_viaje: Viaje, viaje_in: ViajeUpdate, *, updated_by: int) -> Viaje:
     validar_viaje_no_terminal_para_mutacion(db_viaje)
     update_data = viaje_in.model_dump(exclude_unset=True)
+    update_data["updated_by"] = updated_by
 
     for field, value in update_data.items():
         setattr(db_viaje, field, value)
@@ -1586,6 +1587,8 @@ def create_asignacion_viaje(
     db: Session,
     db_viaje: Viaje,
     asignacion_in: ViajeAsignacionCreate,
+    *,
+    created_by: int,
 ) -> AsignacionViaje:
     validar_viaje_no_terminal_para_mutacion(db_viaje)
     estatus_asignado = get_estatus_by_clave(db, "ASIGNADO")
@@ -1621,7 +1624,7 @@ def create_asignacion_viaje(
         activo=True,
         motivo=asignacion_in.motivo,
         comentario=asignacion_in.comentario,
-        created_by=asignacion_in.created_by,
+        created_by=created_by,
     )
     db.add(nueva_asignacion)
     db.flush()
@@ -1630,13 +1633,13 @@ def create_asignacion_viaje(
     db_viaje.id_trailer_actual = asignacion_in.id_trailer
     db_viaje.id_caja_actual = asignacion_in.id_caja
     db_viaje.id_estatus_actual = estatus_asignado.id_estatus
-    db_viaje.updated_by = asignacion_in.created_by
+    db_viaje.updated_by = created_by
 
     historial = HistorialEstatusViaje(
         id_viaje=db_viaje.id_viaje,
         id_estatus=estatus_asignado.id_estatus,
         comentario=asignacion_in.comentario or "Viaje asignado",
-        changed_by=asignacion_in.created_by,
+        changed_by=created_by,
     )
     db.add(historial)
     alerta_asignacion = crear_alerta_asignacion_viaje(
@@ -1665,6 +1668,8 @@ def cambiar_estatus_viaje(
     db_viaje: Viaje,
     cambio_in: ViajeCambioEstatus,
     evidencias_en_payload: list[EvidenciaOperativaInput] | None = None,
+    *,
+    changed_by: int | None,
 ) -> Viaje:
     estatus_actual, estatus_destino, _ = _validar_cambio_estatus_viaje(
         db,
@@ -1706,13 +1711,13 @@ def cambiar_estatus_viaje(
             db_viaje.fecha_llegada = datetime.utcnow()
 
     db_viaje.id_estatus_actual = estatus_destino.id_estatus
-    db_viaje.updated_by = cambio_in.changed_by
+    db_viaje.updated_by = changed_by
 
     historial = HistorialEstatusViaje(
         id_viaje=db_viaje.id_viaje,
         id_estatus=estatus_destino.id_estatus,
         comentario=cambio_in.comentario,
-        changed_by=cambio_in.changed_by,
+        changed_by=changed_by,
     )
     db.add(historial)
     alerta_cambio_estatus = crear_alerta_cambio_estatus_viaje(
@@ -1802,6 +1807,7 @@ def cambiar_estatus_por_clave(
         db,
         db_viaje,
         cambio,
+        changed_by=changed_by,
         evidencias_en_payload=evidencias_en_payload,
     )
 
@@ -1880,6 +1886,7 @@ def iniciar_viaje(
             db,
             db_viaje,
             cambio,
+            changed_by=changed_by,
             evidencias_en_payload=evento_in.evidencias,
         )
     except Exception:
@@ -2079,6 +2086,7 @@ def finalizar_viaje(
             db,
             db_viaje,
             cambio,
+            changed_by=changed_by,
             evidencias_en_payload=evento_in.evidencias,
         )
     except Exception:
@@ -2106,6 +2114,8 @@ def reasignar_viaje(
     db: Session,
     db_viaje: Viaje,
     reasignacion_in: ViajeAsignacionCreate,
+    *,
+    created_by: int,
 ) -> AsignacionViaje:
     validar_viaje_no_terminal_para_mutacion(db_viaje)
     estatus_actual = get_estatus_by_id(db, db_viaje.id_estatus_actual)
@@ -2125,9 +2135,9 @@ def reasignar_viaje(
             id_operador=reasignacion_in.id_operador,
             id_trailer=reasignacion_in.id_trailer,
             id_caja=db_viaje.id_caja_actual,
-            created_by=reasignacion_in.created_by,
+            created_by=created_by,
             motivo=reasignacion_in.motivo,
             comentario=reasignacion_in.comentario,
         )
 
-    return create_asignacion_viaje(db, db_viaje, payload_reasignacion)
+    return create_asignacion_viaje(db, db_viaje, payload_reasignacion, created_by=created_by)

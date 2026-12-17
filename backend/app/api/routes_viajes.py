@@ -146,10 +146,6 @@ def _validar_acceso_viaje(
         )
 
 
-def _resolve_changed_by(current_user: Usuario, requested_changed_by: int | None) -> int | None:
-    return requested_changed_by or current_user.id_usuario
-
-
 def _bloquear_operacion_operador_en_standby(db_viaje, current_user: Usuario) -> None:
     if _usuario_es_admin(current_user):
         return
@@ -167,7 +163,7 @@ def create_new_viaje(
     viaje_in: ViajeCreate,
     created_by: int | None = Query(default=None),
     db: Session = Depends(get_db),
-    _=Depends(require_admin),
+    current_user: Usuario = Depends(require_admin),
 ):
     if not cliente_exists(db, viaje_in.id_cliente):
         raise HTTPException(
@@ -176,7 +172,7 @@ def create_new_viaje(
         )
 
     try:
-        return create_viaje(db, viaje_in, created_by=created_by)
+        return create_viaje(db, viaje_in, created_by=current_user.id_usuario)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -457,9 +453,9 @@ def update_existing_viaje(
         )
 
     sanitized_payload = {field: value for field, value in payload.items() if field not in forbidden_fields}
-    sanitized_payload["updated_by"] = _resolve_changed_by(current_user, viaje_in.updated_by)
-
-    return update_viaje(db, db_viaje, ViajeUpdate(**sanitized_payload))
+    return update_viaje(
+        db, db_viaje, ViajeUpdate(**sanitized_payload), updated_by=current_user.id_usuario
+    )
 
 
 @router.post(
@@ -471,7 +467,7 @@ def create_new_asignacion_viaje(
     viaje_id: int,
     asignacion_in: ViajeAsignacionCreate,
     db: Session = Depends(get_db),
-    _=Depends(require_admin),
+    current_user: Usuario = Depends(require_admin),
 ):
     db_viaje = get_viaje_by_id(db, viaje_id)
     if not db_viaje:
@@ -499,7 +495,9 @@ def create_new_asignacion_viaje(
         )
 
     try:
-        return create_asignacion_viaje(db, db_viaje, asignacion_in)
+        return create_asignacion_viaje(
+            db, db_viaje, asignacion_in, created_by=current_user.id_usuario
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1080,6 +1078,8 @@ def cambiar_estatus(
     _bloquear_operacion_operador_en_standby(db_viaje, current_user)
 
     estatus_destino = get_estatus_by_id(db, cambio_in.id_estatus_destino)
+    if estatus_destino and estatus_destino.clave in {"STANDBY", "CANCELADO"}:
+        require_admin(current_user)
     if estatus_destino and estatus_destino.clave == "INICIADO":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1092,7 +1092,7 @@ def cambiar_estatus(
         )
 
     try:
-        return cambiar_estatus_viaje(db, db_viaje, cambio_in)
+        return cambiar_estatus_viaje(db, db_viaje, cambio_in, changed_by=current_user.id_usuario)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1185,7 +1185,7 @@ def asignar_viaje(
     viaje_id: int,
     asignacion_in: ViajeAsignacionCreate,
     db: Session = Depends(get_db),
-    _=Depends(require_admin),
+    current_user: Usuario = Depends(require_admin),
 ):
     db_viaje = get_viaje_by_id(db, viaje_id)
     if not db_viaje:
@@ -1213,7 +1213,9 @@ def asignar_viaje(
         )
 
     try:
-        return create_asignacion_viaje(db, db_viaje, asignacion_in)
+        return create_asignacion_viaje(
+            db, db_viaje, asignacion_in, created_by=current_user.id_usuario
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1242,7 +1244,7 @@ def iniciar_carga(
             db,
             db_viaje,
             evento_in=accion_in,
-            changed_by=_resolve_changed_by(current_user, None),
+            changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
     except ValueError as exc:
@@ -1273,7 +1275,7 @@ def iniciar_viaje_endpoint(
             db,
             db_viaje,
             evento_in=accion_in,
-            changed_by=_resolve_changed_by(current_user, None),
+            changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
     except ValueError as exc:
@@ -1304,7 +1306,7 @@ def marcar_retraso(
             db,
             db_viaje,
             evento_in=accion_in,
-            changed_by=_resolve_changed_by(current_user, None),
+            changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
     except ValueError as exc:
@@ -1333,7 +1335,7 @@ def poner_standby(
             db,
             db_viaje,
             evento_in=accion_in,
-            changed_by=_resolve_changed_by(current_user, None),
+            changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
     except ValueError as exc:
@@ -1369,7 +1371,7 @@ def solicitar_standby(
             db,
             db_viaje,
             evento_in=accion_in,
-            changed_by=_resolve_changed_by(current_user, None),
+            changed_by=current_user.id_usuario,
         )
         return CambioEstatusResponse(
             id_viaje=db_viaje.id_viaje,
@@ -1403,7 +1405,7 @@ def reiniciar_viaje_endpoint(
             db,
             db_viaje,
             evento_in=accion_in,
-            changed_by=_resolve_changed_by(current_user, None),
+            changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
     except ValueError as exc:
@@ -1436,7 +1438,7 @@ def autorizar_standby(
         return autorizar_standby_viaje(
             db,
             db_viaje,
-            changed_by=_resolve_changed_by(current_user, None),
+            changed_by=current_user.id_usuario,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -1450,7 +1452,7 @@ def reasignar(
     viaje_id: int,
     reasignacion_in: ViajeReasignacionCreate,
     db: Session = Depends(get_db),
-    _=Depends(require_admin),
+    current_user: Usuario = Depends(require_admin),
 ):
     db_viaje = get_viaje_by_id(db, viaje_id)
     if not db_viaje:
@@ -1481,13 +1483,13 @@ def reasignar(
         id_operador=reasignacion_in.id_operador,
         id_trailer=reasignacion_in.id_trailer,
         id_caja=reasignacion_in.id_caja,
-        created_by=reasignacion_in.created_by,
+        created_by=current_user.id_usuario,
         motivo=reasignacion_in.motivo,
         comentario=reasignacion_in.comentario,
     )
 
     try:
-        return reasignar_viaje(db, db_viaje, asignacion)
+        return reasignar_viaje(db, db_viaje, asignacion, created_by=current_user.id_usuario)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1516,7 +1518,7 @@ def finalizar(
             db,
             db_viaje,
             evento_in=accion_in,
-            changed_by=_resolve_changed_by(current_user, None),
+            changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
     except ValueError as exc:
@@ -1544,7 +1546,7 @@ def cancelar(
         return cancelar_viaje(
             db,
             db_viaje,
-            changed_by=_resolve_changed_by(current_user, accion_in.changed_by),
+            changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
     except ValueError as exc:

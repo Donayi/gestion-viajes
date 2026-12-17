@@ -131,6 +131,7 @@ def test_recursos_libres_permiten_asignacion_persistida_y_sesion_utilizable(
             id_caja=caja.id_caja,
             motivo="Asignación exitosa de prueba",
         ),
+        created_by=operador.usuario.id_usuario,
     )
     asignacion_id = asignacion.id_asignacion
     viaje_id = viaje.id_viaje
@@ -195,7 +196,7 @@ def test_mantenimiento_activo_bloquea_asignacion_y_conserva_consistencia(
     )
 
     with pytest.raises(ValueError, match=expected_message):
-        create_asignacion_viaje(db_session, viaje, payload)
+        create_asignacion_viaje(db_session, viaje, payload, created_by=operador.usuario.id_usuario)
 
     db_session.expire_all()
     viaje_persistido = db_session.get(Viaje, viaje.id_viaje)

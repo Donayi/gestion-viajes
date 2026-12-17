@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import event
+from sqlalchemy import event, select
 
 from app.api import deps_auth, routes_viajes
 from app.core.config import settings
@@ -75,11 +75,11 @@ def escenario_evidencias(db_session):
             clave=clave,
             nombre=clave.title(),
             orden_flujo=orden,
-            es_terminal=clave == "FINALIZADO",
+            es_terminal=clave in {"FINALIZADO", "CANCELADO"},
             requiere_evidencia=clave in {"INICIADO", "FINALIZADO"},
         )
         for orden, clave in enumerate(
-            ["CREADO", "ASIGNADO", "CARGANDO", "INICIADO", "RETRASADO", "FINALIZADO"],
+            ["CREADO", "ASIGNADO", "CARGANDO", "INICIADO", "RETRASADO", "FINALIZADO", "STANDBY", "CANCELADO"],
             start=1,
         )
     }
@@ -114,6 +114,8 @@ def escenario_evidencias(db_session):
             ("CREADO", "ASIGNADO", False),
             ("CARGANDO", "INICIADO", False),
             ("INICIADO", "RETRASADO", True),
+            ("INICIADO", "STANDBY", True),
+            ("CARGANDO", "CANCELADO", True),
             ("INICIADO", "FINALIZADO", False),
             ("RETRASADO", "FINALIZADO", True),
         )
@@ -190,10 +192,41 @@ def _auth_headers(usuario):
             "sub": str(usuario.id_usuario),
             "username": usuario.username,
             "role": usuario.rol.nombre,
-            "operator_id": usuario.operador.id_operador,
+            "operator_id": usuario.operador.id_operador if usuario.operador else None,
         }
     )
     return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def cliente_viajes(app, db_session, monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
+    monkeypatch.setattr("app.crud.crud_viajes.notificar_alerta_inmediata_si_aplica", lambda db, alerta: None)
+    return TestClient(app)
+
+
+def _admin(db_session, rol):
+    admin = Usuario(
+        username=f"test_{rol.lower()}",
+        password_hash="not-used",
+        nombre="Admin",
+        apellido="Prueba",
+        rol=Rol(nombre=rol, descripcion="Administración de prueba"),
+    )
+    db_session.add(admin)
+    db_session.commit()
+    return admin
+
+
+def _filas_viaje(db_session, viaje_id):
+    db_session.expire_all()
+    return {
+        modelo: db_session.execute(
+            select(modelo.__table__).where(modelo.id_viaje == viaje_id)
+            .order_by(*modelo.__table__.primary_key)
+        ).all()
+        for modelo in (Viaje, AsignacionViaje, HistorialEstatusViaje, EventoOperativoViaje)
+    }
 
 
 def _preparar_finalizacion(db_session, escenario):
@@ -657,6 +690,197 @@ def test_endpoint_generico_conserva_error_para_destino_inexistente(
     assert exc_info.value.detail == "Estatus actual o destino inválido"
 
 
+def test_alta_y_edicion_ignoran_identidad_enviada(cliente_viajes, db_session, escenario_evidencias):
+    caso = escenario_evidencias
+    admin = _admin(db_session, "ADMIN")
+    otro_id = caso["usuario"].id_usuario
+    respuesta = cliente_viajes.post(
+        "/viajes/",
+        params={"created_by": otro_id},
+        json={
+            "id_cliente": caso["viaje"].id_cliente,
+            "lugar_inicio": "Origen de prueba",
+            "lugar_destino": "Destino de prueba",
+            "folio_viaje_cliente": "CLI-PRUEBA",
+        },
+        headers=_auth_headers(admin),
+    )
+    assert respuesta.status_code == 201, respuesta.text
+    db_session.expire_all()
+    viaje = db_session.get(Viaje, respuesta.json()["id_viaje"])
+    assert viaje.created_by == viaje.updated_by == admin.id_usuario
+    historial = db_session.query(HistorialEstatusViaje).filter_by(id_viaje=viaje.id_viaje).one()
+    assert historial.changed_by == admin.id_usuario
+
+    editor = _admin(db_session, "ADMIN_OPERACIONES")
+    respuesta = cliente_viajes.put(
+        f"/viajes/{viaje.id_viaje}",
+        json={"updated_by": otro_id, "observaciones": "Edición de prueba"},
+        headers=_auth_headers(editor),
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    db_session.expire_all()
+    assert viaje.observaciones == "Edición de prueba"
+    assert viaje.created_by == admin.id_usuario
+    assert viaje.updated_by == editor.id_usuario
+    assert historial.changed_by == admin.id_usuario
+
+
+def test_admin_no_puede_omitir_validacion_de_estado_actual(cliente_viajes, db_session, escenario_evidencias):
+    caso = escenario_evidencias
+    admin = _admin(db_session, "ADMIN")
+    viaje_id = caso["viaje"].id_viaje
+    assert caso["viaje"].estatus_actual.clave == "CARGANDO"
+    antes = _filas_viaje(db_session, viaje_id)
+    respuesta = cliente_viajes.post(
+        f"/viajes/{viaje_id}/cambiar-estatus",
+        json={
+            "id_estatus_destino": caso["estados"]["STANDBY"].id_estatus,
+            "comentario": "Transición inválida",
+        },
+        headers=_auth_headers(admin),
+    )
+    assert respuesta.status_code == 400
+    assert respuesta.json()["detail"] == "La transición de estatus no está permitida"
+    assert _filas_viaje(db_session, viaje_id) == antes
+
+
+def test_operador_ajeno_no_puede_marcar_retraso(cliente_viajes, db_session, escenario_evidencias):
+    caso = escenario_evidencias
+    _preparar_finalizacion(db_session, caso)
+    ajeno = Usuario(
+        username="operador_ajeno",
+        password_hash="not-used",
+        nombre="Otro",
+        apellido="Operador",
+        rol=caso["usuario"].rol,
+    )
+    db_session.add(Operador(alias="Operador ajeno", usuario=ajeno))
+    db_session.commit()
+    viaje_id = caso["viaje"].id_viaje
+    antes = _filas_viaje(db_session, viaje_id)
+    respuesta = cliente_viajes.post(
+        f"/viajes/{viaje_id}/cambiar-estatus",
+        json={
+            "id_estatus_destino": caso["estados"]["RETRASADO"].id_estatus,
+            "comentario": "Retraso de prueba",
+            "changed_by": caso["usuario"].id_usuario,
+        },
+        headers=_auth_headers(ajeno),
+    )
+    assert respuesta.status_code == 403
+    assert _filas_viaje(db_session, viaje_id) == antes
+
+
+@pytest.mark.parametrize(
+    "destino,ruta",
+    [
+        ("STANDBY", "cambiar-estatus"),
+        ("STANDBY", "poner-standby"),
+        ("STANDBY", "autorizar-standby"),
+        ("CANCELADO", "cambiar-estatus"),
+        ("CANCELADO", "cancelar"),
+    ],
+)
+def test_operador_asignado_no_puede_aplicar_transicion_administrativa(
+    cliente_viajes, db_session, escenario_evidencias, destino, ruta
+):
+    caso = escenario_evidencias
+    if destino == "STANDBY":
+        _preparar_finalizacion(db_session, caso)
+    viaje_id = caso["viaje"].id_viaje
+    datos = {"comentario": "Acción administrativa"}
+    if ruta == "cambiar-estatus":
+        datos["id_estatus_destino"] = caso["estados"][destino].id_estatus
+    elif ruta == "poner-standby":
+        datos = _payload([]).model_dump(mode="json")
+
+    antes = _filas_viaje(db_session, viaje_id)
+    respuesta = cliente_viajes.post(
+        f"/viajes/{viaje_id}/{ruta}", json=datos, headers=_auth_headers(caso["usuario"])
+    )
+    assert respuesta.status_code == 403
+    assert _filas_viaje(db_session, viaje_id) == antes
+
+
+@pytest.mark.parametrize("rol", ["ADMIN", "ADMIN_OPERACIONES"])
+@pytest.mark.parametrize(
+    "destino,ruta",
+    [
+        ("STANDBY", "cambiar-estatus"),
+        ("STANDBY", "poner-standby"),
+        ("CANCELADO", "cambiar-estatus"),
+        ("CANCELADO", "cancelar"),
+    ],
+)
+def test_transicion_administrativa_persiste_actor_autenticado(
+    cliente_viajes, db_session, escenario_evidencias, rol, destino, ruta
+):
+    caso = escenario_evidencias
+    admin = _admin(db_session, rol)
+    viaje = caso["viaje"]
+    if destino == "STANDBY":
+        _preparar_finalizacion(db_session, caso)
+    datos = {"comentario": "Acción administrativa", "changed_by": caso["usuario"].id_usuario}
+    if ruta == "cambiar-estatus":
+        datos["id_estatus_destino"] = caso["estados"][destino].id_estatus
+    elif ruta == "poner-standby":
+        datos = _payload([]).model_dump(mode="json")
+
+    respuesta = cliente_viajes.post(
+        f"/viajes/{viaje.id_viaje}/{ruta}", json=datos, headers=_auth_headers(admin)
+    )
+    assert respuesta.status_code == 200, respuesta.text
+    db_session.expire_all()
+    assert viaje.estatus_actual.clave == destino
+    assert viaje.updated_by == admin.id_usuario
+    assert caso["asignacion"].activo is False
+    assert viaje.id_operador_actual is None
+    assert viaje.id_trailer_actual is None
+    assert viaje.id_caja_actual == (caso["caja"].id_caja if destino == "STANDBY" else None)
+    historial = db_session.query(HistorialEstatusViaje).filter_by(
+        id_viaje=viaje.id_viaje, id_estatus=caso["estados"][destino].id_estatus
+    ).one()
+    assert historial.changed_by == admin.id_usuario
+    if ruta == "poner-standby":
+        evento = db_session.query(EventoOperativoViaje).filter_by(id_viaje=viaje.id_viaje).one()
+        assert evento.created_by == admin.id_usuario
+        assert evento.id_operador == caso["operador"].id_operador
+
+
+@pytest.mark.parametrize("ruta,codigo", [("asignaciones", 201), ("asignar", 200), ("reasignar", 200)])
+def test_asignacion_separa_usuario_responsable_y_operador(
+    cliente_viajes, db_session, escenario_evidencias, ruta, codigo
+):
+    caso = escenario_evidencias
+    admin = _admin(db_session, "ADMIN")
+    viaje = caso["viaje"]
+    viaje.id_estatus_actual = caso["estados"]["ASIGNADO"].id_estatus
+    db_session.commit()
+    respuesta = cliente_viajes.post(
+        f"/viajes/{viaje.id_viaje}/{ruta}",
+        json={
+            "id_operador": caso["operador"].id_operador,
+            "id_trailer": caso["trailer"].id_trailer,
+            "id_caja": caso["caja"].id_caja,
+            "motivo": "Asignación de prueba",
+            "comentario": "Cambio administrativo",
+            "created_by": caso["usuario"].id_usuario,
+        },
+        headers=_auth_headers(admin),
+    )
+    assert respuesta.status_code == codigo, respuesta.text
+    db_session.expire_all()
+    nueva = db_session.query(AsignacionViaje).filter_by(id_viaje=viaje.id_viaje, activo=True).one()
+    assert caso["asignacion"].activo is False
+    assert nueva.created_by == viaje.updated_by == admin.id_usuario
+    assert nueva.id_operador == viaje.id_operador_actual == caso["operador"].id_operador
+    historial = db_session.query(HistorialEstatusViaje).filter_by(
+        id_viaje=viaje.id_viaje, id_estatus=caso["estados"]["ASIGNADO"].id_estatus
+    ).one()
+    assert historial.changed_by == admin.id_usuario
+
+
 def test_endpoint_generico_conserva_transiciones_no_operativas(
     db_session, escenario_evidencias
 ):
@@ -669,6 +893,7 @@ def test_endpoint_generico_conserva_transiciones_no_operativas(
         ViajeCambioEstatus(
             id_estatus_destino=escenario_evidencias["estados"]["RETRASADO"].id_estatus,
             comentario="Transición genérica permitida",
+            changed_by=999_999,
         ),
         db_session,
         escenario_evidencias["usuario"],
@@ -678,6 +903,11 @@ def test_endpoint_generico_conserva_transiciones_no_operativas(
     snapshot_despues = _snapshot_atomico(db_session, viaje.id_viaje)
     assert resultado.id_estatus_actual == escenario_evidencias["estados"]["RETRASADO"].id_estatus
     assert db_session.get(Viaje, viaje.id_viaje).estatus_actual.clave == "RETRASADO"
+    assert viaje.updated_by == escenario_evidencias["usuario"].id_usuario
+    historial = db_session.query(HistorialEstatusViaje).filter_by(
+        id_viaje=viaje.id_viaje, id_estatus=viaje.id_estatus_actual
+    ).one()
+    assert historial.changed_by == viaje.updated_by
     assert snapshot_despues["historial"] == snapshot_antes["historial"] + 1
     assert snapshot_despues["id_estatus_actual"] != snapshot_antes["id_estatus_actual"]
     for campo in (
