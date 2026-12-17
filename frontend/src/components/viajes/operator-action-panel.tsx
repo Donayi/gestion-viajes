@@ -392,6 +392,7 @@ export function OperatorActionPanel({
 
     try {
       const presign = await getPresignedUrlRequest({
+        id_viaje: viaje.id_viaje,
         filename: actionEvidenceDraft.file.file.name,
         content_type: actionEvidenceDraft.file.file.type || "application/octet-stream",
         size_bytes: actionEvidenceDraft.file.file.size,

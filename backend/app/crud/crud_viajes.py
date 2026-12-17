@@ -430,6 +430,7 @@ def create_archivo_storage_upload(
     content_type: str,
     size_bytes: int | None,
     subido_por: int | None,
+    id_viaje: int | None = None,
 ) -> ArchivoStorage:
     bucket = settings.r2_bucket
     if not bucket:
@@ -449,6 +450,7 @@ def create_archivo_storage_upload(
             build_public_file_url(file_key)
         ),
         subido_por=subido_por,
+        id_viaje=id_viaje,
     )
     db.add(db_archivo)
     db.commit()
@@ -665,10 +667,12 @@ def create_documento_caja_actual_viaje(
     return db_documento
 
 
-def _validar_archivo_evidencia(db: Session, archivo_id: int) -> None:
+def _validar_archivo_evidencia(db: Session, archivo_id: int, viaje_id: int) -> None:
     archivo = db.get(ArchivoStorage, archivo_id)
     if archivo is None:
         raise ValueError("El archivo especificado no existe")
+    if archivo.id_viaje is None or archivo.id_viaje != viaje_id:
+        raise ValueError("El archivo de la evidencia no pertenece al viaje")
     if not verificar_objeto_r2(archivo.bucket, archivo.file_key, archivo.size_bytes):
         raise ValueError("El archivo de la evidencia no existe o su tamaño no coincide")
 
@@ -681,7 +685,7 @@ def create_evidencia_viaje(
     if not tipo_evidencia_exists(db, evidencia_in.id_tipo_evidencia):
         raise ValueError("El tipo de evidencia especificado no existe")
 
-    _validar_archivo_evidencia(db, evidencia_in.id_archivo)
+    _validar_archivo_evidencia(db, evidencia_in.id_archivo, db_viaje.id_viaje)
 
     if evidencia_in.id_operador is not None and not operador_exists(db, evidencia_in.id_operador):
         raise ValueError("El operador especificado no existe")
@@ -754,7 +758,9 @@ def update_evidencia_viaje(
         raise ValueError("El tipo de evidencia especificado no existe")
 
     if "id_archivo" in update_data or "id_evento_operativo" in update_data:
-        _validar_archivo_evidencia(db, update_data.get("id_archivo", db_evidencia.id_archivo))
+        _validar_archivo_evidencia(
+            db, update_data.get("id_archivo", db_evidencia.id_archivo), db_evidencia.id_viaje
+        )
 
     if (
         "id_operador" in update_data
@@ -903,7 +909,7 @@ def _crear_evento_y_evidencias_operativas(
         if not tipo_evidencia_exists(db, evidencia.id_tipo_evidencia):
             raise ValueError("El tipo de evidencia especificado no existe")
         if evidencia.id_archivo not in verificados:
-            _validar_archivo_evidencia(db, evidencia.id_archivo)
+            _validar_archivo_evidencia(db, evidencia.id_archivo, db_viaje.id_viaje)
             verificados.add(evidencia.id_archivo)
 
     db_evento = _crear_evento_operativo_viaje(

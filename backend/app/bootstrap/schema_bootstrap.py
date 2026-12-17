@@ -1,7 +1,7 @@
 from app.db.base import Base
 from app.db.database import engine
 import app.models  # noqa: F401
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 
 _BITACORA_FUNCTION_BODY = """BEGIN
@@ -100,6 +100,25 @@ def _install_bitacora_immutability(connection) -> None:
         )
 
 
+def _ensure_archivos_storage_viaje(connection) -> None:
+    connection.exec_driver_sql(
+        "ALTER TABLE archivos_storage ADD COLUMN IF NOT EXISTS id_viaje INTEGER"
+    )
+    for fk in inspect(connection).get_foreign_keys("archivos_storage"):
+        if fk["constrained_columns"] == ["id_viaje"]:
+            if (
+                fk["referred_table"] != "viajes"
+                or fk["referred_columns"] != ["id_viaje"]
+                or fk["options"].get("ondelete", "NO ACTION") != "NO ACTION"
+            ):
+                raise RuntimeError("La FK de archivos_storage.id_viaje es incompatible")
+            return
+    connection.exec_driver_sql(
+        "ALTER TABLE archivos_storage ADD CONSTRAINT fk_archivos_storage_viaje "
+        "FOREIGN KEY (id_viaje) REFERENCES viajes(id_viaje)"
+    )
+
+
 def run_schema_bootstrap() -> None:
     with engine.begin() as connection:
         connection.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS control_respaldo")
@@ -178,6 +197,7 @@ def run_schema_bootstrap() -> None:
         connection.exec_driver_sql(
             "ALTER TABLE IF EXISTS viajes ADD COLUMN IF NOT EXISTS lugar_destino_longitud NUMERIC(10,7)"
         )
+        _ensure_archivos_storage_viaje(connection)
         connection.exec_driver_sql(
             "ALTER TABLE IF EXISTS evidencias ADD COLUMN IF NOT EXISTS id_evento_operativo INTEGER"
         )

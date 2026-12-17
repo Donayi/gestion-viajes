@@ -99,6 +99,7 @@ class PresignUploadRequest(BaseModel):
     filename: str
     content_type: str
     size_bytes: int | None = None
+    id_viaje: int | None = None
 
 
 class PresignUploadResponse(BaseModel):

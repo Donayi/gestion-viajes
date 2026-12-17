@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -6,9 +6,11 @@ import pytest
 from botocore.exceptions import ClientError
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import event, select
+from sqlalchemy import event, inspect, select
+from sqlalchemy.exc import IntegrityError
 
-from app.api import deps_auth, routes_viajes
+from app.api import deps_auth, routes_evidencias, routes_viajes
+from app.bootstrap import schema_bootstrap
 from app.core.config import settings
 from app.core.security import create_access_token
 from app.crud.crud_viajes import finalizar_viaje, iniciar_viaje
@@ -145,6 +147,8 @@ def escenario_evidencias(db_session, head_object):
     )
     db_session.add(viaje)
     db_session.flush()
+    for archivo in archivos.values():
+        archivo.id_viaje = viaje.id_viaje
 
     asignacion = AsignacionViaje(
         id_viaje=viaje.id_viaje,
@@ -416,6 +420,217 @@ def test_finalizacion_rechaza_referencias_inexistentes(
             escenario_evidencias["viaje"],
             _payload([evidencia], kilometraje=1200),
         )
+
+
+def test_bootstrap_repetible_con_archivos_existentes(db_session, escenario_evidencias, monkeypatch):
+    caso = escenario_evidencias
+    viaje_id = caso["viaje"].id_viaje
+    historico = caso["archivos"][TIPO_GENERAL]
+    historico.id_viaje = None
+    db_session.add(Evidencia(
+        id_viaje=viaje_id,
+        id_tipo_evidencia=caso["tipos"][TIPO_GENERAL].id_tipo_evidencia,
+        id_archivo=historico.id_archivo,
+    ))
+    db_session.flush()
+    antes = _filas_viaje(db_session, viaje_id)
+    conexion = db_session.connection()
+    # Usar la transacción aislada de la prueba, sin abrir el motor de la aplicación.
+    monkeypatch.setattr(schema_bootstrap, "engine", conexion)
+    monkeypatch.setattr(conexion, "begin", lambda: nullcontext(conexion))
+    schema_bootstrap.run_schema_bootstrap()
+    schema_bootstrap.run_schema_bootstrap()
+    claves = [
+        fk for fk in inspect(conexion).get_foreign_keys("archivos_storage")
+        if fk["constrained_columns"] == ["id_viaje"]
+    ]
+    assert len(claves) == 1
+    assert claves[0]["referred_table"] == "viajes"
+    assert claves[0]["referred_columns"] == ["id_viaje"]
+    assert _filas_viaje(db_session, viaje_id) == antes
+    assert historico.id_viaje is None
+    assert caso["archivos"][TIPO_INICIO].id_viaje == viaje_id
+
+
+def test_bootstrap_actualiza_tabla_anterior_sin_inferir_viaje(db_session):
+    conexion = db_session.connection()
+    # Las tablas temporales ocultan las reales solo en esta conexión.
+    conexion.exec_driver_sql("CREATE TEMP TABLE viajes (id_viaje INTEGER PRIMARY KEY) ON COMMIT DROP")
+    conexion.exec_driver_sql(
+        "CREATE TEMP TABLE archivos_storage (id_archivo INTEGER PRIMARY KEY) ON COMMIT DROP"
+    )
+    conexion.exec_driver_sql("INSERT INTO archivos_storage VALUES (1)")
+    for _ in range(2):
+        schema_bootstrap._ensure_archivos_storage_viaje(conexion)
+        assert conexion.exec_driver_sql("SELECT id_archivo, id_viaje FROM archivos_storage").all() == [(1, None)]
+    with pytest.raises(IntegrityError) as error:
+        with conexion.begin_nested():
+            conexion.exec_driver_sql("UPDATE archivos_storage SET id_viaje = 99 WHERE id_archivo = 1")
+    assert error.value.orig.sqlstate == "23503"
+    assert error.value.orig.diag.constraint_name == "fk_archivos_storage_viaje"
+
+
+@pytest.fixture
+def firma_r2(monkeypatch):
+    monkeypatch.setattr(settings, "r2_bucket", "test-evidencias")
+    firma = Mock(return_value="https://storage.invalid/carga")
+    monkeypatch.setattr(routes_evidencias, "generate_presigned_upload_url", firma)
+    return firma
+
+
+def _solicitar_carga(cliente, usuario, **contexto):
+    return cliente.post(
+        "/evidencias/presign-upload",
+        json={"filename": "prueba.jpg", "content_type": "image/jpeg", "size_bytes": 1024, **contexto},
+        headers=_auth_headers(usuario),
+    )
+
+
+@pytest.mark.parametrize("rol", ["OPERADOR", "ADMIN", "ADMIN_OPERACIONES"])
+def test_firma_y_asociacion_al_viaje_autorizado(
+    cliente_viajes, db_session, escenario_evidencias, firma_r2, head_object, rol
+):
+    caso = escenario_evidencias
+    usuario = caso["usuario"] if rol == "OPERADOR" else _admin(db_session, rol)
+    viaje_id = caso["viaje"].id_viaje
+    respuesta = _solicitar_carga(cliente_viajes, usuario, id_viaje=viaje_id)
+    assert respuesta.status_code == 201, respuesta.text
+    datos = respuesta.json()
+    assert set(datos) == {"upload_url", "file_key", "id_archivo"}
+    firma_r2.assert_called_once_with(datos["file_key"], "image/jpeg")
+    db_session.expire_all()
+    archivo = db_session.get(ArchivoStorage, datos["id_archivo"])
+    assert archivo.id_viaje == viaje_id
+    assert archivo.subido_por == usuario.id_usuario
+    alta = cliente_viajes.post(
+        f"/viajes/{viaje_id}/evidencias",
+        json={"id_archivo": archivo.id_archivo, "id_tipo_evidencia": caso["tipos"][TIPO_GENERAL].id_tipo_evidencia},
+        headers=_auth_headers(usuario),
+    )
+    assert alta.status_code == 201, alta.text
+    head_object.assert_called_once_with(Bucket=archivo.bucket, Key=archivo.file_key)
+    db_session.expire_all()
+    evidencia = db_session.get(Evidencia, alta.json()["id_evidencia"])
+    assert (evidencia.id_viaje, evidencia.id_archivo) == (viaje_id, archivo.id_archivo)
+
+
+@pytest.mark.parametrize("rol,contexto", [("ADMIN", {}), ("MANTENIMIENTO", {}), ("OPERADOR", {"id_viaje": None})])
+def test_firma_compartida_sin_viaje(cliente_viajes, db_session, escenario_evidencias, firma_r2, rol, contexto):
+    usuario = escenario_evidencias["usuario"] if rol == "OPERADOR" else _admin(db_session, rol)
+    respuesta = _solicitar_carga(cliente_viajes, usuario, **contexto)
+    assert respuesta.status_code == 201, respuesta.text
+    firma_r2.assert_called_once()
+    db_session.expire_all()
+    archivo = db_session.get(ArchivoStorage, respuesta.json()["id_archivo"])
+    assert archivo.id_viaje is None
+    assert archivo.subido_por == usuario.id_usuario
+
+
+@pytest.fixture
+def otro_viaje(db_session, escenario_evidencias):
+    viaje = Viaje(
+        folio="OTRO-VIAJE-SEC04B",
+        id_cliente=escenario_evidencias["viaje"].id_cliente,
+        lugar_inicio="Origen",
+        lugar_destino="Destino",
+        id_estatus_actual=escenario_evidencias["estados"]["CREADO"].id_estatus,
+    )
+    db_session.add(viaje)
+    db_session.commit()
+    return viaje
+
+
+@pytest.mark.parametrize("rol,codigo", [("OPERADOR", 403), ("MANTENIMIENTO", 403), ("ADMIN", 404)])
+def test_contexto_no_autorizado_no_firma_ni_registra(
+    cliente_viajes, db_session, escenario_evidencias, otro_viaje, firma_r2, rol, codigo
+):
+    usuario = escenario_evidencias["usuario"] if rol == "OPERADOR" else _admin(db_session, rol)
+    viaje_id = -1 if rol == "ADMIN" else otro_viaje.id_viaje
+    antes = db_session.query(ArchivoStorage).count()
+    respuesta = _solicitar_carga(cliente_viajes, usuario, id_viaje=viaje_id)
+    assert respuesta.status_code == codigo
+    firma_r2.assert_not_called()
+    assert db_session.query(ArchivoStorage).count() == antes
+
+
+@pytest.mark.parametrize("contexto", ["sin_viaje", "otro_viaje"])
+@pytest.mark.parametrize("accion", ["alta", "iniciar-viaje", "finalizar", "reemplazo"])
+def test_archivo_fuera_de_contexto_no_cambia_el_viaje(
+    cliente_viajes, db_session, escenario_evidencias, otro_viaje, head_object, contexto, accion
+):
+    caso = escenario_evidencias
+    viaje_id = caso["viaje"].id_viaje
+    tipo = TIPO_CIERRE if accion == "finalizar" else TIPO_INICIO
+    if accion == "finalizar":
+        _preparar_finalizacion(db_session, caso)
+    archivo = caso["archivos"][tipo]
+    vinculo = otro_viaje.id_viaje if contexto == "otro_viaje" else None
+    archivo.id_viaje = vinculo
+    archivo.subido_por = caso["usuario"].id_usuario
+    if accion == "reemplazo":
+        anterior = Evidencia(
+            id_viaje=viaje_id,
+            id_tipo_evidencia=caso["tipos"][TIPO_GENERAL].id_tipo_evidencia,
+            id_archivo=caso["archivos"][TIPO_GENERAL].id_archivo,
+        )
+        db_session.add(anterior)
+    db_session.commit()
+    antes = _filas_viaje(db_session, viaje_id)
+    ruta = f"/viajes/{viaje_id}"
+    headers = _auth_headers(caso["usuario"])
+    evidencia = _evidencia_input(caso, tipo)
+    if accion == "reemplazo":
+        respuesta = cliente_viajes.put(
+            f"{ruta}/evidencias/{anterior.id_evidencia}",
+            json={"id_archivo": archivo.id_archivo, "comentario": "Cambio rechazado"},
+            headers=headers,
+        )
+    elif accion == "alta":
+        respuesta = cliente_viajes.post(
+            f"{ruta}/evidencias", json=evidencia.model_dump(mode="json"), headers=headers
+        )
+    else:
+        respuesta = cliente_viajes.post(
+            f"{ruta}/{accion}", json=_payload([evidencia]).model_dump(mode="json"), headers=headers
+        )
+    assert respuesta.status_code == 400, respuesta.text
+    assert respuesta.json() == {"detail": "El archivo de la evidencia no pertenece al viaje"}
+    head_object.assert_not_called()
+    assert _filas_viaje(db_session, viaje_id) == antes
+    assert archivo.id_viaje == vinculo
+
+
+def test_evidencia_historica_admite_edicion_y_reemplazo_sin_rellenar_vinculo(
+    cliente_viajes, db_session, escenario_evidencias, head_object
+):
+    caso = escenario_evidencias
+    viaje_id = caso["viaje"].id_viaje
+    historico = caso["archivos"][TIPO_GENERAL]
+    historico.id_viaje = None
+    evidencia = Evidencia(
+        id_viaje=viaje_id,
+        id_tipo_evidencia=caso["tipos"][TIPO_GENERAL].id_tipo_evidencia,
+        id_archivo=historico.id_archivo,
+    )
+    db_session.add(evidencia)
+    db_session.commit()
+    headers = _auth_headers(caso["usuario"])
+    ruta = f"/viajes/{viaje_id}/evidencias/{evidencia.id_evidencia}"
+    edicion = cliente_viajes.put(ruta, json={"comentario": "Corrección histórica"}, headers=headers)
+    assert edicion.status_code == 200, edicion.text
+    db_session.expire_all()
+    assert evidencia.comentario == "Corrección histórica"
+    assert evidencia.id_archivo == historico.id_archivo
+    assert historico.id_viaje is None
+    head_object.assert_not_called()
+
+    nuevo = caso["archivos"][TIPO_INICIO]
+    reemplazo = cliente_viajes.put(ruta, json={"id_archivo": nuevo.id_archivo}, headers=headers)
+    assert reemplazo.status_code == 200, reemplazo.text
+    head_object.assert_called_once_with(Bucket=nuevo.bucket, Key=nuevo.file_key)
+    db_session.expire_all()
+    assert evidencia.id_archivo == nuevo.id_archivo
+    assert historico.id_viaje is None
 
 
 def _error_head(codigo, estado):

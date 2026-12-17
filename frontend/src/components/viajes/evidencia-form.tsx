@@ -97,6 +97,7 @@ export function EvidenciaForm({
 
     try {
       const presign = await getPresignedUrlRequest({
+        id_viaje: viajeId,
         filename: file.file.name,
         content_type: file.file.type || "application/octet-stream",
         size_bytes: file.file.size

@@ -5,6 +5,7 @@ export type TipoEvidencia = {
 };
 
 export type PresignUploadRequest = {
+  id_viaje?: number;
   filename: string;
   content_type: string;
   size_bytes?: number | null;

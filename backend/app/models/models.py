@@ -493,6 +493,9 @@ class ArchivoStorage(Base):
     hash_sha256: Mapped[str | None] = mapped_column(String(255), nullable=True)
     url_publica: Mapped[str | None] = mapped_column(String(500), nullable=True)
     subido_por: Mapped[int | None] = mapped_column(ForeignKey("usuarios.id_usuario"), nullable=True)
+    id_viaje: Mapped[int | None] = mapped_column(
+        ForeignKey("viajes.id_viaje", name="fk_archivos_storage_viaje"), nullable=True
+    )
     created_at: Mapped[DateTime] = mapped_column(DateTime, nullable=False, server_default=func.now())
 
     usuario_subio = relationship("Usuario", back_populates="archivos_subidos")
