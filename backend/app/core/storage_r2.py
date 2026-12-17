@@ -52,9 +52,10 @@ class VerificacionR2NoDisponible(RuntimeError):
     pass
 
 
-def verificar_objeto_r2(bucket: str, file_key: str, size_bytes: int | None) -> bool:
+def _consultar_objeto_r2(bucket: str, file_key: str):
     try:
-        metadata = get_r2_client().head_object(Bucket=bucket, Key=file_key)
+        client = get_r2_client()
+        metadata = client.head_object(Bucket=bucket, Key=file_key)
         actual = metadata["ContentLength"]
         if type(actual) is not int or actual < 0:
             raise ValueError("ContentLength inválido")
@@ -62,12 +63,35 @@ def verificar_objeto_r2(bucket: str, file_key: str, size_bytes: int | None) -> b
         code = exc.response.get("Error", {}).get("Code")
         status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
         if code in {"404", "NoSuchKey", "NotFound"} and status in {None, 404}:
-            return False
+            return None
         raise VerificacionR2NoDisponible() from exc
     except Exception as exc:
         raise VerificacionR2NoDisponible() from exc
 
+    return client, actual
+
+
+def verificar_objeto_r2(bucket: str, file_key: str, size_bytes: int | None) -> bool:
+    objeto = _consultar_objeto_r2(bucket, file_key)
+    if objeto is None:
+        return False
+    _, actual = objeto
     return size_bytes is None or actual == size_bytes
+
+
+def generate_presigned_download_url(bucket: str, file_key: str) -> str | None:
+    objeto = _consultar_objeto_r2(bucket, file_key)
+    if objeto is None:
+        return None
+    client, _ = objeto
+    try:
+        return client.generate_presigned_url(
+            ClientMethod="get_object",
+            Params={"Bucket": bucket, "Key": file_key},
+            ExpiresIn=300,
+        )
+    except Exception as exc:
+        raise VerificacionR2NoDisponible() from exc
 
 
 def build_evidencia_file_key(filename: str) -> str:

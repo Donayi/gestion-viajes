@@ -9,7 +9,7 @@ import { ErrorState } from "@/components/ui/error-state";
 import { Input } from "@/components/ui/input";
 import { LoadingState } from "@/components/ui/loading-state";
 import { ApiError } from "@/services/api-client";
-import { getDocumentosRequest } from "@/services/documentos.service";
+import { getDocumentosRequest, openDocumento } from "@/services/documentos.service";
 import type { DocumentoEntidadTipo, DocumentoRecord } from "@/types/documento";
 
 export default function AdminDocumentosPage() {
@@ -58,6 +58,15 @@ export default function AdminDocumentosPage() {
       return haystack.includes(normalized);
     });
   }, [documentos, entityType, search]);
+
+  async function handleFile(documento: DocumentoRecord, download = false) {
+    setError(null);
+    try {
+      await openDocumento(documento, download);
+    } catch (currentError) {
+      setError(currentError instanceof ApiError ? currentError.message : "No fue posible acceder al documento");
+    }
+  }
 
   if (loading) {
     return <LoadingState label="Cargando documentos..." />;
@@ -130,23 +139,18 @@ export default function AdminDocumentosPage() {
                   <td className="px-4 py-4 text-slate-700">{documento.activo ? "Activo" : "Inactivo"}</td>
                   <td className="px-4 py-4">
                     <div className="flex gap-2">
-                      {documento.archivo?.url_publica ? (
+                      {documento.id_archivo ? (
                         <>
-                          <a href={documento.archivo.url_publica} rel="noopener noreferrer" target="_blank">
-                            <Button type="button" variant="secondary">Ver</Button>
-                          </a>
-                          <a
-                            download={documento.archivo.nombre_original ?? `documento-${documento.id_documento}`}
-                            href={documento.archivo.url_publica}
-                            rel="noopener noreferrer"
-                            target="_blank"
-                          >
-                            <Button type="button" variant="ghost">Descargar</Button>
-                          </a>
+                          <Button onClick={() => void handleFile(documento)} type="button" variant="secondary">
+                            Ver
+                          </Button>
+                          <Button onClick={() => void handleFile(documento, true)} type="button" variant="ghost">
+                            Descargar
+                          </Button>
                         </>
                       ) : (
                         <span className="rounded-full bg-slate-100 px-3 py-2 text-xs font-medium text-slate-500">
-                          Sin URL disponible
+                          Sin archivo
                         </span>
                       )}
                     </div>

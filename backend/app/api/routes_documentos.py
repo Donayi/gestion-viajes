@@ -1,7 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps_auth import require_admin
+from app.core.storage_r2 import VerificacionR2NoDisponible, generate_presigned_download_url
 from app.crud.crud_viajes import (
     archivo_storage_exists,
     caja_exists,
@@ -11,7 +13,7 @@ from app.crud.crud_viajes import (
     trailer_exists,
 )
 from app.db.deps import get_db
-from app.models.models import Documento, Usuario
+from app.models.models import ArchivoStorage, Documento, Usuario
 from app.schemas.documento import (
     DocumentoAdminCreate,
     DocumentoAdminResponse,
@@ -21,6 +23,18 @@ from app.schemas.documento import (
 
 
 router = APIRouter(prefix="/documentos", tags=["Documentos"])
+
+
+def respuesta_descarga(archivo: ArchivoStorage | None) -> JSONResponse:
+    if archivo is None:
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+    try:
+        url = generate_presigned_download_url(archivo.bucket, archivo.file_key)
+    except VerificacionR2NoDisponible:
+        raise HTTPException(status_code=503, detail="No fue posible preparar la descarga") from None
+    if url is None:
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+    return JSONResponse({"url": url}, headers={"Cache-Control": "no-store"})
 
 
 def _validar_entidad_documental(db: Session, entidad_tipo: str, entidad_id: int) -> None:
@@ -84,6 +98,20 @@ def list_documentos_admin(
         query = query.filter(Documento.activo.is_(True))
 
     return query.order_by(Documento.id_documento.desc()).all()
+
+
+@router.get("/{documento_id}/descarga", response_model=dict[str, str])
+def descargar_documento_admin(
+    documento_id: int,
+    db: Session = Depends(get_db),
+    _current_user: Usuario = Depends(require_admin),
+):
+    documento = db.query(Documento).filter(
+        Documento.id_documento == documento_id, Documento.id_viaje.is_(None)
+    ).one_or_none()
+    if documento is None:
+        raise HTTPException(status_code=404, detail="Documento no encontrado")
+    return respuesta_descarga(documento.archivo)
 
 
 @router.post("", response_model=DocumentoAdminResponse, status_code=status.HTTP_201_CREATED)

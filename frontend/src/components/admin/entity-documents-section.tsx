@@ -11,6 +11,7 @@ import {
   deleteDocumentoRequest,
   getDocumentosRequest,
   getTiposDocumentoRequest,
+  openDocumento,
   updateDocumentoRequest,
 } from "@/services/documentos.service";
 import { getPresignedUrlRequest, uploadFileToR2 } from "@/services/evidencias.service";
@@ -104,6 +105,15 @@ export function EntityDocumentsSection({
   useEffect(() => {
     void load();
   }, [load]);
+
+  async function handleFile(documento: DocumentoRecord, download = false) {
+    setLoadingError(null);
+    try {
+      await openDocumento(documento, download);
+    } catch (currentError) {
+      setLoadingError(currentError instanceof ApiError ? currentError.message : "No fue posible acceder al documento");
+    }
+  }
 
   function resetForm() {
     setForm({
@@ -347,23 +357,18 @@ export function EntityDocumentsSection({
                     </div>
 
                     <div className="flex flex-wrap gap-2">
-                      {documento.archivo?.url_publica ? (
+                      {documento.id_archivo ? (
                         <>
-                          <a href={documento.archivo.url_publica} rel="noopener noreferrer" target="_blank">
-                            <Button type="button" variant="secondary">Ver</Button>
-                          </a>
-                          <a
-                            download={documento.archivo.nombre_original ?? `documento-${documento.id_documento}`}
-                            href={documento.archivo.url_publica}
-                            rel="noopener noreferrer"
-                            target="_blank"
-                          >
-                            <Button type="button" variant="ghost">Descargar</Button>
-                          </a>
+                          <Button onClick={() => void handleFile(documento)} type="button" variant="secondary">
+                            Ver
+                          </Button>
+                          <Button onClick={() => void handleFile(documento, true)} type="button" variant="ghost">
+                            Descargar
+                          </Button>
                         </>
                       ) : (
                         <span className="rounded-full bg-slate-100 px-3 py-2 text-xs font-medium text-slate-500">
-                          Sin URL disponible
+                          Sin archivo
                         </span>
                       )}
                       <Button onClick={() => {

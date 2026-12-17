@@ -1,4 +1,5 @@
 import { apiFetch } from "@/services/api-client";
+import { openSignedFile } from "@/services/evidencias.service";
 import type {
   CreateDocumentoPayload,
   DocumentoEntidadTipo,
@@ -6,6 +7,13 @@ import type {
   TipoDocumento,
   UpdateDocumentoPayload,
 } from "@/types/documento";
+
+export function openDocumento(documento: DocumentoRecord, download = false) {
+  return openSignedFile(
+    () => apiFetch<{ url: string }>(`/documentos/${documento.id_documento}/descarga`),
+    download ? documento.archivo?.nombre_original || `documento-${documento.id_documento}` : undefined
+  );
+}
 
 export function getTiposDocumentoRequest(aplicaA?: DocumentoEntidadTipo) {
   const query = aplicaA ? `?aplica_a=${aplicaA}` : "";

@@ -486,6 +486,21 @@ def get_evidencias_by_viaje(db: Session, viaje_id: int) -> list[Evidencia]:
     )
 
 
+def get_documento_en_contexto_viaje(db: Session, viaje: Viaje, documento_id: int) -> Documento | None:
+    condiciones = [Documento.id_viaje == viaje.id_viaje]
+    # Una unidad sin asignar nunca debe coincidir con una FK nula del documento.
+    for columna, actual in (
+        (Documento.id_operador, viaje.id_operador_actual),
+        (Documento.id_trailer, viaje.id_trailer_actual),
+        (Documento.id_caja, viaje.id_caja_actual),
+    ):
+        if actual is not None:
+            condiciones.append(columna == actual)
+    return db.query(Documento).filter(
+        Documento.id_documento == documento_id, or_(*condiciones)
+    ).one_or_none()
+
+
 def get_documentos_by_viaje(db: Session, viaje_id: int) -> list[Documento]:
     return (
         db.query(Documento)

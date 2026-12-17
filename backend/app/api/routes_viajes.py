@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps_auth import is_admin_user, require_admin, require_admin_or_operador
+from app.api.routes_documentos import respuesta_descarga
 from app.core.storage_r2 import VerificacionR2NoDisponible
 from app.crud.crud_kpis import get_kpis_operativos_dashboard
 from app.crud.crud_viajes import (
@@ -28,6 +29,7 @@ from app.crud.crud_viajes import (
     get_asignaciones_enriched_by_viaje,
     get_cajas_disponibles,
     get_disponibilidad_resumen,
+    get_documento_en_contexto_viaje,
     get_documentos_by_caja,
     get_documentos_by_operador,
     get_documentos_by_trailer,
@@ -72,7 +74,7 @@ from app.crud.crud_viajes import (
     reiniciar_viaje,
 )
 from app.db.deps import get_db
-from app.models.models import Usuario
+from app.models.models import Evidencia, Usuario, Viaje
 from app.schemas.documento import DocumentoCreate, DocumentoResponse, TipoDocumentoResponse
 from app.schemas.evidencia import (
     ArchivoStoragePruebaResponse,
@@ -671,6 +673,18 @@ def list_documentos_by_viaje(
     return get_documentos_by_viaje(db, viaje_id)
 
 
+@router.get("/{viaje_id}/documentos/{documento_id}/descarga", response_model=dict[str, str])
+def descargar_documento_viaje(
+    documento_id: int,
+    viaje: Viaje = Depends(get_viaje),
+    db: Session = Depends(get_db),
+):
+    documento = get_documento_en_contexto_viaje(db, viaje, documento_id)
+    if documento is None:
+        raise HTTPException(status_code=404, detail="Documento no encontrado")
+    return respuesta_descarga(documento.archivo)
+
+
 @router.post(
     "/{viaje_id}/operador-actual/documentos",
     response_model=DocumentoResponse,
@@ -980,6 +994,15 @@ def get_evidencia(
         )
 
     return db_evidencia
+
+
+@router.get("/{viaje_id}/evidencias/{evidencia_id}/descarga", response_model=dict[str, str])
+def descargar_evidencia_viaje(evidencia: Evidencia = Depends(get_evidencia)):
+    archivo = evidencia.archivo
+    # Los archivos anteriores a SEC-04B conservan la asociación a través de Evidencia.
+    if archivo is not None and archivo.id_viaje not in (None, evidencia.id_viaje):
+        raise HTTPException(status_code=404, detail="Archivo no encontrado")
+    return respuesta_descarga(archivo)
 
 
 @router.put(

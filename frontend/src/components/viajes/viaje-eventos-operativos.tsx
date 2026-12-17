@@ -10,6 +10,7 @@ import { useSession } from "@/hooks/use-session";
 import { formatDateTime } from "@/lib/formatters";
 import { isAdmin } from "@/lib/permissions";
 import { ApiError } from "@/services/api-client";
+import { getDescargaEvidenciaRequest, openSignedFile } from "@/services/evidencias.service";
 import { updateEventoOperativoRequest } from "@/services/viajes.service";
 import type { EvidenciaResponse } from "@/types/evidencia";
 import type { EventoOperativoViaje } from "@/types/viaje";
@@ -35,6 +36,7 @@ type EventFormState = {
 
 type PreviewState = {
   evidencia: EvidenciaResponse;
+  url: string;
   kind: "image" | "pdf" | "unsupported";
 } | null;
 
@@ -98,6 +100,7 @@ export function ViajeEventosOperativos({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewState>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
 
   function openCorrection(evento: EventoOperativoViaje) {
     setEditingEvent(evento);
@@ -112,22 +115,25 @@ export function ViajeEventosOperativos({
     setError(null);
   }
 
-  function openPreview(evidencia: EvidenciaResponse) {
-    if (isImageEvidence(evidencia)) {
-      setPreview({ evidencia, kind: "image" });
-      return;
+  async function handleFile(evidencia: EvidenciaResponse, action: "preview" | "open" | "download") {
+    setFileError(null);
+    const request = () => getDescargaEvidenciaRequest(viajeId, evidencia.id_evidencia);
+    try {
+      if (action === "preview") {
+        const { url } = await request();
+        const kind = isImageEvidence(evidencia) ? "image" : isPdfEvidence(evidencia) ? "pdf" : "unsupported";
+        setPreview({ evidencia, kind, url });
+      } else {
+        await openSignedFile(request, action === "download" ? getEvidenceLabel(evidencia) : undefined);
+      }
+    } catch (currentError) {
+      setFileError(currentError instanceof ApiError ? currentError.message : "No fue posible acceder a la evidencia");
     }
-
-    if (isPdfEvidence(evidencia)) {
-      setPreview({ evidencia, kind: "pdf" });
-      return;
-    }
-
-    setPreview({ evidencia, kind: "unsupported" });
   }
 
   function closePreview() {
     setPreview(null);
+    setFileError(null);
   }
 
   async function handleSaveCorrection() {
@@ -185,6 +191,7 @@ export function ViajeEventosOperativos({
           </span>
         </div>
 
+        {fileError && !preview ? <p role="alert" className="mt-3 text-sm text-red-700">{fileError}</p> : null}
         {eventos.length === 0 ? (
           <div className="mt-5 rounded-[1.5rem] border border-dashed border-slate-200 bg-slate-50 px-4 py-5 text-sm text-slate-500">
             Aún no hay capturas operativas para este viaje.
@@ -256,7 +263,6 @@ export function ViajeEventosOperativos({
                   ) : (
                     <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       {evento.evidencias.map((evidencia) => {
-                        const url = evidencia.archivo?.url_publica;
                         const label = getEvidenceLabel(evidencia);
                         const image = isImageEvidence(evidencia);
                         const pdf = isPdfEvidence(evidencia);
@@ -267,17 +273,9 @@ export function ViajeEventosOperativos({
                             className="group overflow-hidden rounded-[1.25rem] border border-slate-200 bg-slate-50 transition hover:border-brand-300 hover:bg-brand-50"
                             key={evidencia.id_evidencia}
                           >
-                            {image && url ? (
-                              <img
-                                alt={label}
-                                className="h-32 w-full object-cover transition group-hover:scale-[1.02]"
-                                src={url}
-                              />
-                            ) : (
-                              <div className="flex h-32 items-center justify-center bg-slate-100 px-4 text-center text-sm font-medium text-slate-500">
-                                Archivo sin vista previa
-                              </div>
-                            )}
+                            <div className="flex h-32 items-center justify-center bg-slate-100 text-sm font-medium text-slate-500">
+                              {image ? "Imagen" : pdf ? "PDF" : "Archivo"}
+                            </div>
 
                             <div className="space-y-2 px-3 py-3">
                               <p className="line-clamp-2 text-sm font-medium text-slate-900">{label}</p>
@@ -291,52 +289,21 @@ export function ViajeEventosOperativos({
                               <div className="flex flex-wrap gap-2 pt-1">
                                 {canCorrect ? (
                                   <>
-                                    {url ? (
-                                      <Button
-                                        className="min-h-9 rounded-lg px-3 py-2 text-xs"
-                                        onClick={() => openPreview(evidencia)}
-                                        title="Vista previa del archivo"
-                                        type="button"
-                                        variant="secondary"
-                                      >
-                                        Ver
-                                      </Button>
-                                    ) : (
-                                      <span className="inline-flex min-h-9 items-center rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-500">
-                                        Sin URL disponible
-                                      </span>
-                                    )}
-                                    {url ? (
-                                      <a
-                                        download={label}
-                                        href={url}
-                                        rel="noopener noreferrer"
-                                        target="_blank"
-                                        title="Descargar archivo"
-                                      >
-                                        <Button className="min-h-9 rounded-lg px-3 py-2 text-xs" type="button" variant="ghost">
-                                          Descargar
-                                        </Button>
-                                      </a>
-                                    ) : (
-                                      <span className="inline-flex min-h-9 items-center rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-500">
-                                        Sin URL disponible
-                                      </span>
-                                    )}
+                                    <Button type="button" variant="secondary" onClick={() => void handleFile(evidencia, "preview")}>
+                                      Ver
+                                    </Button>
+                                    <Button type="button" variant="ghost" onClick={() => void handleFile(evidencia, "download")}>
+                                      Descargar
+                                    </Button>
                                   </>
-                                ) : url ? (
-                                  <a
+                                ) : (
+                                  <button
+                                    type="button"
                                     className="text-[11px] font-medium text-brand-700"
-                                    href={url}
-                                    rel="noopener noreferrer"
-                                    target="_blank"
+                                    onClick={() => void handleFile(evidencia, image || pdf ? "open" : "download")}
                                   >
                                     {image || pdf ? "Abrir archivo" : "Descargar archivo"}
-                                  </a>
-                                ) : (
-                                  <p className="text-[11px] font-medium text-slate-500">
-                                    Archivo sin URL pública
-                                  </p>
+                                  </button>
                                 )}
                               </div>
                             </div>
@@ -461,18 +428,18 @@ export function ViajeEventosOperativos({
             </div>
 
             <div className="max-h-[calc(90vh-96px)] overflow-auto p-5">
-              {preview.kind === "image" && preview.evidencia.archivo?.url_publica ? (
+              {preview.kind === "image" ? (
                 <img
                   alt={getEvidenceLabel(preview.evidencia)}
                   className="mx-auto max-h-[70vh] w-auto rounded-[1.5rem] object-contain"
-                  src={preview.evidencia.archivo.url_publica}
+                  src={preview.url}
                 />
               ) : null}
 
-              {preview.kind === "pdf" && preview.evidencia.archivo?.url_publica ? (
+              {preview.kind === "pdf" ? (
                 <iframe
                   className="h-[70vh] w-full rounded-[1.5rem] border border-slate-200"
-                  src={preview.evidencia.archivo.url_publica}
+                  src={preview.url}
                   title={getEvidenceLabel(preview.evidencia)}
                 />
               ) : null}
@@ -484,31 +451,13 @@ export function ViajeEventosOperativos({
               ) : null}
 
               <div className="mt-4 flex flex-wrap gap-3">
-                {preview.evidencia.archivo?.url_publica ? (
-                  <>
-                    <a
-                      href={preview.evidencia.archivo.url_publica}
-                      rel="noopener noreferrer"
-                      target="_blank"
-                    >
-                      <Button type="button" variant="secondary">
-                        Abrir en nueva pestaña
-                      </Button>
-                    </a>
-                    <a
-                      download={getEvidenceLabel(preview.evidencia)}
-                      href={preview.evidencia.archivo.url_publica}
-                      rel="noopener noreferrer"
-                      target="_blank"
-                    >
-                      <Button type="button" variant="ghost">
-                        Descargar
-                      </Button>
-                    </a>
-                  </>
-                ) : (
-                  <p className="text-sm text-slate-500">Esta evidencia no tiene URL pública disponible.</p>
-                )}
+                {fileError ? <p role="alert" className="w-full text-sm text-red-700">{fileError}</p> : null}
+                <Button type="button" variant="secondary" onClick={() => void handleFile(preview.evidencia, "open")}>
+                  Abrir en nueva pestaña
+                </Button>
+                <Button type="button" variant="ghost" onClick={() => void handleFile(preview.evidencia, "download")}>
+                  Descargar
+                </Button>
               </div>
             </div>
           </div>
