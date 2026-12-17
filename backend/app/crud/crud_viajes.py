@@ -24,7 +24,7 @@ from app.models.models import (
     Viaje,
 )
 from app.core.config import settings
-from app.core.storage_r2 import build_public_file_url
+from app.core.storage_r2 import build_public_file_url, verificar_objeto_r2
 from app.crud.viajes_helpers import (
     _generate_next_viaje_folio,
     _get_ultimo_evento_operativo_por_tipo,
@@ -665,6 +665,14 @@ def create_documento_caja_actual_viaje(
     return db_documento
 
 
+def _validar_archivo_evidencia(db: Session, archivo_id: int) -> None:
+    archivo = db.get(ArchivoStorage, archivo_id)
+    if archivo is None:
+        raise ValueError("El archivo especificado no existe")
+    if not verificar_objeto_r2(archivo.bucket, archivo.file_key, archivo.size_bytes):
+        raise ValueError("El archivo de la evidencia no existe o su tamaño no coincide")
+
+
 def create_evidencia_viaje(
     db: Session,
     db_viaje: Viaje,
@@ -673,8 +681,7 @@ def create_evidencia_viaje(
     if not tipo_evidencia_exists(db, evidencia_in.id_tipo_evidencia):
         raise ValueError("El tipo de evidencia especificado no existe")
 
-    if not archivo_storage_exists(db, evidencia_in.id_archivo):
-        raise ValueError("El archivo especificado no existe")
+    _validar_archivo_evidencia(db, evidencia_in.id_archivo)
 
     if evidencia_in.id_operador is not None and not operador_exists(db, evidencia_in.id_operador):
         raise ValueError("El operador especificado no existe")
@@ -711,12 +718,6 @@ def _crear_evidencias_operativas_para_evento(
     evidencias_creadas: list[Evidencia] = []
 
     for evidencia_in in evidencias:
-        if not tipo_evidencia_exists(db, evidencia_in.id_tipo_evidencia):
-            raise ValueError("El tipo de evidencia especificado no existe")
-
-        if not archivo_storage_exists(db, evidencia_in.id_archivo):
-            raise ValueError("El archivo especificado no existe")
-
         db_evidencia = Evidencia(
             id_viaje=db_viaje.id_viaje,
             id_evento_operativo=db_evento.id_evento,
@@ -752,8 +753,8 @@ def update_evidencia_viaje(
     if "id_tipo_evidencia" in update_data and not tipo_evidencia_exists(db, update_data["id_tipo_evidencia"]):
         raise ValueError("El tipo de evidencia especificado no existe")
 
-    if "id_archivo" in update_data and not archivo_storage_exists(db, update_data["id_archivo"]):
-        raise ValueError("El archivo especificado no existe")
+    if "id_archivo" in update_data or "id_evento_operativo" in update_data:
+        _validar_archivo_evidencia(db, update_data.get("id_archivo", db_evidencia.id_archivo))
 
     if (
         "id_operador" in update_data
@@ -896,6 +897,15 @@ def _crear_evento_y_evidencias_operativas(
     payload: EventoOperativoCargaPayload | EventoOperativoRetrasoPayload | EventoOperativoViajePayload,
     changed_by: int | None = None,
 ) -> EventoOperativoViaje:
+    # file_key es única. Verificar todo el lote antes del primer flush del evento.
+    verificados = set()
+    for evidencia in payload.evidencias or []:
+        if not tipo_evidencia_exists(db, evidencia.id_tipo_evidencia):
+            raise ValueError("El tipo de evidencia especificado no existe")
+        if evidencia.id_archivo not in verificados:
+            _validar_archivo_evidencia(db, evidencia.id_archivo)
+            verificados.add(evidencia.id_archivo)
+
     db_evento = _crear_evento_operativo_viaje(
         db,
         db_viaje,
@@ -966,16 +976,13 @@ def transicion_permitida(
 
 
 def _viaje_tiene_evidencias_validas(db: Session, viaje_id: int) -> bool:
-    return (
-        db.query(Evidencia.id_evidencia)
-        .join(ArchivoStorage, Evidencia.id_archivo == ArchivoStorage.id_archivo)
-        .filter(
-            Evidencia.id_viaje == viaje_id,
-            Evidencia.id_archivo.isnot(None),
-        )
-        .first()
-        is not None
+    archivos = (
+        db.query(ArchivoStorage)
+        .join(Evidencia, Evidencia.id_archivo == ArchivoStorage.id_archivo)
+        .filter(Evidencia.id_viaje == viaje_id)
+        .distinct()
     )
+    return any(verificar_objeto_r2(a.bucket, a.file_key, a.size_bytes) for a in archivos)
 
 
 def _payload_tiene_evidencias_validas(
@@ -1061,9 +1068,10 @@ def _validar_requisitos_evidencia_transicion(
             accion="finalizar",
         )
     elif transicion.requiere_evidencia:
-        tiene_evidencias_validas = _viaje_tiene_evidencias_validas(
-            db, db_viaje.id_viaje
-        ) or _payload_tiene_evidencias_validas(db, evidencias_en_payload)
+        # Las evidencias del evento ya se comprobaron en R2 antes de asociarlas.
+        tiene_evidencias_validas = _payload_tiene_evidencias_validas(
+            db, evidencias_en_payload
+        ) or _viaje_tiene_evidencias_validas(db, db_viaje.id_viaje)
         if not tiene_evidencias_validas:
             raise ValueError(
                 f"La transición a {estatus_destino.clave} requiere al menos una evidencia asociada al viaje con id_archivo válido"
@@ -1844,6 +1852,7 @@ def iniciar_carga_viaje(
         "CARGANDO",
         changed_by=changed_by,
         comentario=comentario or evento_in.comentario or "Viaje en proceso de carga",
+        evidencias_en_payload=evento_in.evidencias,
     )
 
 
@@ -1915,6 +1924,7 @@ def marcar_retraso_viaje(
         "RETRASADO",
         changed_by=changed_by,
         comentario=comentario or evento_in.comentario or "Viaje retrasado",
+        evidencias_en_payload=evento_in.evidencias,
     )
 
 
@@ -1939,6 +1949,7 @@ def poner_standby_viaje(
         "STANDBY",
         changed_by=changed_by,
         comentario=comentario or "Viaje en standby",
+        evidencias_en_payload=evento_in.evidencias,
     )
 
 

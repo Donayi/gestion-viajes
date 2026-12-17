@@ -1,9 +1,11 @@
+from contextlib import contextmanager
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps_auth import is_admin_user, require_admin, require_admin_or_operador
+from app.core.storage_r2 import VerificacionR2NoDisponible
 from app.crud.crud_kpis import get_kpis_operativos_dashboard
 from app.crud.crud_viajes import (
     archivo_storage_exists,
@@ -111,6 +113,24 @@ from app.schemas.viaje import (
 )
 
 router = APIRouter(prefix="/viajes", tags=["Viajes"])
+
+
+@contextmanager
+def _manejar_errores_operacion(db: Session):
+    try:
+        yield
+    except VerificacionR2NoDisponible:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No fue posible verificar el almacenamiento de evidencias",
+        ) from None
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
 
 
 def _usuario_es_admin(current_user: Usuario) -> bool:
@@ -910,13 +930,8 @@ def create_new_evidencia_viaje(
             detail="El evento operativo especificado no pertenece al viaje",
         )
 
-    try:
+    with _manejar_errores_operacion(db):
         return create_evidencia_viaje(db, db_viaje, evidencia_in)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.get(
@@ -1023,13 +1038,8 @@ def update_evidencia(
             detail="El evento operativo especificado no pertenece al viaje",
         )
 
-    try:
+    with _manejar_errores_operacion(db):
         return update_evidencia_viaje(db, db_evidencia, evidencia_in)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.delete(
@@ -1091,13 +1101,8 @@ def cambiar_estatus(
             detail="La transición a FINALIZADO debe realizarse mediante /finalizar",
         )
 
-    try:
+    with _manejar_errores_operacion(db):
         return cambiar_estatus_viaje(db, db_viaje, cambio_in, changed_by=current_user.id_usuario)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.get(
@@ -1239,7 +1244,7 @@ def iniciar_carga(
         )
     _bloquear_operacion_operador_en_standby(db_viaje, current_user)
 
-    try:
+    with _manejar_errores_operacion(db):
         return iniciar_carga_viaje(
             db,
             db_viaje,
@@ -1247,11 +1252,6 @@ def iniciar_carga(
             changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/{viaje_id}/iniciar-viaje", response_model=ViajeResponse)
@@ -1270,7 +1270,7 @@ def iniciar_viaje_endpoint(
         )
     _bloquear_operacion_operador_en_standby(db_viaje, current_user)
 
-    try:
+    with _manejar_errores_operacion(db):
         return iniciar_viaje(
             db,
             db_viaje,
@@ -1278,11 +1278,6 @@ def iniciar_viaje_endpoint(
             changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/{viaje_id}/marcar-retraso", response_model=ViajeResponse)
@@ -1301,7 +1296,7 @@ def marcar_retraso(
         )
     _bloquear_operacion_operador_en_standby(db_viaje, current_user)
 
-    try:
+    with _manejar_errores_operacion(db):
         return marcar_retraso_viaje(
             db,
             db_viaje,
@@ -1309,11 +1304,6 @@ def marcar_retraso(
             changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/{viaje_id}/poner-standby", response_model=ViajeResponse)
@@ -1330,7 +1320,7 @@ def poner_standby(
             detail="Viaje no encontrado",
         )
 
-    try:
+    with _manejar_errores_operacion(db):
         return poner_standby_viaje(
             db,
             db_viaje,
@@ -1338,11 +1328,6 @@ def poner_standby(
             changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/{viaje_id}/solicitar-standby", response_model=CambioEstatusResponse)
@@ -1366,7 +1351,7 @@ def solicitar_standby(
             detail="Viaje no encontrado",
         )
 
-    try:
+    with _manejar_errores_operacion(db):
         solicitar_standby_viaje(
             db,
             db_viaje,
@@ -1378,11 +1363,6 @@ def solicitar_standby(
             id_estatus_actual=db_viaje.id_estatus_actual,
             mensaje="Solicitud registrada, pendiente de autorización administrativa",
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/{viaje_id}/reiniciar-viaje", response_model=ViajeResponse)
@@ -1400,7 +1380,7 @@ def reiniciar_viaje_endpoint(
             detail="Viaje no encontrado",
         )
 
-    try:
+    with _manejar_errores_operacion(db):
         return reiniciar_viaje(
             db,
             db_viaje,
@@ -1408,11 +1388,6 @@ def reiniciar_viaje_endpoint(
             changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/{viaje_id}/autorizar-standby", response_model=ViajeResponse)
@@ -1434,17 +1409,12 @@ def autorizar_standby(
             detail="No existe una solicitud de standby pendiente para este viaje",
         )
 
-    try:
+    with _manejar_errores_operacion(db):
         return autorizar_standby_viaje(
             db,
             db_viaje,
             changed_by=current_user.id_usuario,
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/{viaje_id}/reasignar", response_model=ViajeAsignacionResponse)
@@ -1513,7 +1483,7 @@ def finalizar(
         )
     _bloquear_operacion_operador_en_standby(db_viaje, current_user)
 
-    try:
+    with _manejar_errores_operacion(db):
         return finalizar_viaje(
             db,
             db_viaje,
@@ -1521,11 +1491,6 @@ def finalizar(
             changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
 
 
 @router.post("/{viaje_id}/cancelar", response_model=ViajeResponse)
@@ -1542,15 +1507,10 @@ def cancelar(
             detail="Viaje no encontrado",
         )
 
-    try:
+    with _manejar_errores_operacion(db):
         return cancelar_viaje(
             db,
             db_viaje,
             changed_by=current_user.id_usuario,
             comentario=accion_in.comentario,
         )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc

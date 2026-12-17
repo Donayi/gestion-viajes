@@ -3,6 +3,7 @@ from uuid import uuid4
 import logging
 
 import boto3
+from botocore.exceptions import ClientError
 
 from app.core.config import settings
 
@@ -45,6 +46,28 @@ def get_r2_client():
         aws_access_key_id=settings.r2_access_key_id,
         aws_secret_access_key=settings.r2_secret_access_key,
     )
+
+
+class VerificacionR2NoDisponible(RuntimeError):
+    pass
+
+
+def verificar_objeto_r2(bucket: str, file_key: str, size_bytes: int | None) -> bool:
+    try:
+        metadata = get_r2_client().head_object(Bucket=bucket, Key=file_key)
+        actual = metadata["ContentLength"]
+        if type(actual) is not int or actual < 0:
+            raise ValueError("ContentLength inválido")
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code")
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in {"404", "NoSuchKey", "NotFound"} and status in {None, 404}:
+            return False
+        raise VerificacionR2NoDisponible() from exc
+    except Exception as exc:
+        raise VerificacionR2NoDisponible() from exc
+
+    return size_bytes is None or actual == size_bytes
 
 
 def build_evidencia_file_key(filename: str) -> str:
