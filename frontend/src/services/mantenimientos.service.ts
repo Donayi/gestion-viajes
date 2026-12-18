@@ -105,6 +105,12 @@ export function updateMantenimientoChecklistItemRequest(
   );
 }
 
+export function getDescargaMantenimientoArchivoRequest(mantenimientoId: number, mantenimientoArchivoId: number) {
+  return apiFetch<{ url: string }>(
+    `/mantenimientos/${mantenimientoId}/archivos/${mantenimientoArchivoId}/descarga`
+  );
+}
+
 export function getMantenimientoArchivosRequest(mantenimientoId: number, soloActivos = false) {
   const query = soloActivos ? "?solo_activos=true" : "";
   return apiFetch<MantenimientoArchivoRecord[]>(`/mantenimientos/${mantenimientoId}/archivos${query}`);
@@ -149,6 +155,16 @@ export function deleteMantenimientoArchivoRequest(
     {
       method: "DELETE",
     }
+  );
+}
+
+export function getDescargaChecklistEvidenciaRequest(
+  mantenimientoId: number,
+  itemId: number,
+  checklistEvidenciaId: number
+) {
+  return apiFetch<{ url: string }>(
+    `/mantenimientos/${mantenimientoId}/checklist/${itemId}/evidencias/${checklistEvidenciaId}/descarga`
   );
 }
 

@@ -10,7 +10,8 @@ from app.core.security import create_access_token
 from app.db.deps import get_db
 from app.models.models import (
     ArchivoStorage, AsignacionViaje, Caja, CatalogoEstatusViaje, Cliente, Documento,
-    Evidencia, Operador, Rol, TipoDocumento, TipoEvidencia, Trailer, Usuario, Viaje,
+    Evidencia, Mantenimiento, MantenimientoArchivo, MantenimientoChecklistEvidencia,
+    MantenimientoChecklistItem, Operador, Rol, TipoDocumento, TipoEvidencia, Trailer, Usuario, Viaje,
 )
 
 
@@ -101,6 +102,7 @@ def caso(app, db_session, monkeypatch):
     return SimpleNamespace(
         http=TestClient(app), headers=headers, ruta=ruta, r2=r2, cliente_r2=cliente_r2,
         viaje=viaje, otro=otro, asignacion=asignacion, evidencias=evidencias,
+        usuarios=usuarios, archivo=archivo,
     )
 
 
@@ -204,11 +206,15 @@ def _error_r2(codigo, estado):
     ("firma", RuntimeError("detalle privado"), 503),
 ])
 def test_ausencia_y_fallos_de_r2(caso, fase, error, estado):
+    _comprobar_error_r2(caso, caso.ruta("actual"), fase, error, estado)
+
+
+def _comprobar_error_r2(caso, ruta, fase, error, estado):
     if fase == "head":
         caso.r2.head_object.side_effect = error
     else:
         caso.r2.generate_presigned_url.side_effect = error
-    respuesta = caso.http.get(caso.ruta("actual"), headers=caso.headers("ADMIN"))
+    respuesta = caso.http.get(ruta, headers=caso.headers("ADMIN"))
     assert respuesta.status_code == estado
     detalle = "Archivo no encontrado" if estado == 404 else "No fue posible preparar la descarga"
     assert respuesta.json() == {"detail": detalle}
@@ -216,3 +222,83 @@ def test_ausencia_y_fallos_de_r2(caso, fase, error, estado):
         caso.r2.generate_presigned_url.assert_not_called()
     else:
         caso.r2.generate_presigned_url.assert_called_once()
+
+
+@pytest.fixture
+def ordenes(caso, db_session):
+    tecnico = caso.usuarios["MANTENIMIENTO"]
+    orden = Mantenimiento(
+        entidad_tipo="TRAILER", id_trailer=caso.viaje.id_trailer_actual,
+        tipo_mantenimiento="PREVENTIVO", descripcion="Orden de prueba", created_by=tecnico.id_usuario,
+    )
+    otra = Mantenimiento(
+        entidad_tipo="CAJA", id_caja=caso.viaje.id_caja_actual,
+        tipo_mantenimiento="PREVENTIVO", descripcion="Otra orden", created_by=tecnico.id_usuario,
+    )
+    item = MantenimientoChecklistItem(mantenimiento=orden, nombre="Frenos")
+    otro_item = MantenimientoChecklistItem(mantenimiento=orden, nombre="Luces")
+    general = MantenimientoArchivo(
+        mantenimiento=orden, tipo_archivo="OTRO", archivo=caso.archivo("general"),
+    )
+    evidencia = MantenimientoChecklistEvidencia(item=item, archivo=caso.archivo("checklist"))
+    db_session.add_all([orden, otra, item, otro_item, general, evidencia])
+    db_session.commit()
+
+    def ruta(flujo, mantenimiento=orden, rubro=item):
+        base = f"/mantenimientos/{mantenimiento.id_mantenimiento}"
+        if flujo == "general":
+            return f"{base}/archivos/{general.id_mantenimiento_archivo}/descarga"
+        return f"{base}/checklist/{rubro.id_item}/evidencias/{evidencia.id_checklist_evidencia}/descarga"
+
+    return SimpleNamespace(
+        orden=orden, otra=otra, otro_item=otro_item, ruta=ruta,
+        registros={"general": general, "checklist": evidencia},
+    )
+
+
+@pytest.mark.parametrize("flujo", ["general", "checklist"])
+@pytest.mark.parametrize("rol", ["ADMIN", "ADMIN_OPERACIONES", "MANTENIMIENTO"])
+@pytest.mark.parametrize("activo", [True, False])
+def test_descarga_mantenimiento_autorizado(caso, ordenes, db_session, flujo, rol, activo):
+    ordenes.registros[flujo].activo = activo
+    db_session.commit()
+    respuesta = caso.http.get(ordenes.ruta(flujo), headers=caso.headers(rol))
+    _comprobar_firma(caso, respuesta, flujo)
+
+
+@pytest.mark.parametrize("flujo", ["general", "checklist"])
+def test_descarga_mantenimiento_denegada_antes_de_r2(caso, ordenes, db_session, flujo):
+    ruta = ordenes.ruta(flujo)
+    assert caso.http.get(ruta).status_code == 401
+    assert caso.http.get(ruta, headers=caso.headers("OPERADOR")).status_code == 403
+    otro = Usuario(
+        username="otro_tecnico", nombre="Otro", apellido="Técnico", password_hash="not-used",
+        rol=caso.usuarios["MANTENIMIENTO"].rol,
+    )
+    db_session.add(otro)
+    db_session.flush()
+    ordenes.orden.created_by = otro.id_usuario
+    db_session.commit()
+    assert caso.http.get(ruta, headers=caso.headers("MANTENIMIENTO")).status_code == 403
+    caso.cliente_r2.assert_not_called()
+
+
+@pytest.mark.parametrize("flujo", ["general", "checklist"])
+def test_descarga_fuera_de_orden_o_item_no_consulta_r2(caso, ordenes, flujo):
+    headers = caso.headers("MANTENIMIENTO")
+    ruta = ordenes.ruta(flujo, mantenimiento=ordenes.otra)
+    assert caso.http.get(ruta, headers=headers).status_code == 404
+    if flujo == "checklist":
+        ruta = ordenes.ruta(flujo, rubro=ordenes.otro_item)
+        assert caso.http.get(ruta, headers=headers).status_code == 404
+    caso.cliente_r2.assert_not_called()
+
+
+@pytest.mark.parametrize("flujo", ["general", "checklist"])
+@pytest.mark.parametrize("fase,error,estado", [
+    ("head", _error_r2("NoSuchKey", 404), 404),
+    ("head", _error_r2("AccessDenied", 403), 503),
+    ("firma", RuntimeError("detalle privado"), 503),
+])
+def test_descarga_mantenimiento_errores_r2(caso, ordenes, flujo, fase, error, estado):
+    _comprobar_error_r2(caso, ordenes.ruta(flujo), fase, error, estado)

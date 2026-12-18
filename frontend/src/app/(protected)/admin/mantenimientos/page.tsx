@@ -22,7 +22,7 @@ import {
 } from "@/lib/evidence-files";
 import { isAdmin, isMantenimiento } from "@/lib/permissions";
 import { ApiError } from "@/services/api-client";
-import { getPresignedUrlRequest, uploadFileToR2 } from "@/services/evidencias.service";
+import { getPresignedUrlRequest, openSignedFile, uploadFileToR2 } from "@/services/evidencias.service";
 import {
   cancelarMantenimientoRequest,
   cerrarMantenimientoRequest,
@@ -30,6 +30,8 @@ import {
   createMantenimientoRequest,
   createMantenimientoArchivoRequest,
   deleteChecklistItemEvidenciaRequest,
+  getDescargaChecklistEvidenciaRequest,
+  getDescargaMantenimientoArchivoRequest,
   deleteMantenimientoArchivoRequest,
   getMantenimientoRecursosDisponiblesRequest,
   getMantenimientosRequest,
@@ -177,6 +179,65 @@ function isImageFile(contentType: string | null | undefined) {
 
 function isPdfFile(contentType: string | null | undefined) {
   return (contentType ?? "").includes("pdf");
+}
+
+function ArchivoOrden({
+  request, filename, contentType, onError,
+}: {
+  request: () => Promise<{ url: string }>;
+  filename: string;
+  contentType: string | null;
+  onError: (message: string | null) => void;
+}) {
+  const [preview, setPreview] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const image = isImageFile(contentType);
+  const pdf = isPdfFile(contentType);
+
+  async function handleFile(action: "preview" | "open" | "download") {
+    onError(null);
+    setBusy(true);
+    try {
+      if (action === "preview") {
+        setPreview(preview ? null : (await request()).url);
+      } else {
+        await openSignedFile(request, action === "download" ? filename : undefined);
+      }
+    } catch (error) {
+      onError(error instanceof ApiError ? error.message : "No fue posible acceder al archivo");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <div className="overflow-hidden rounded-2xl border border-slate-200 bg-slate-50">
+        {!preview ? (
+          <div className="p-4 text-center text-sm text-slate-500">
+            {image ? "Imagen" : pdf ? "PDF" : "Archivo"}
+          </div>
+        ) : image ? (
+          <img src={preview} alt={filename} className="max-h-96 w-full object-contain" />
+        ) : (
+          <iframe src={preview} title={filename} className="h-96 w-full" />
+        )}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {image || pdf ? (
+          <Button type="button" variant="secondary" disabled={busy} onClick={() => void handleFile("preview")}>
+            {preview ? "Cerrar vista previa" : "Vista previa"}
+          </Button>
+        ) : null}
+        <Button type="button" variant="secondary" disabled={busy} onClick={() => void handleFile("open")}>
+          Abrir
+        </Button>
+        <Button type="button" variant="ghost" disabled={busy} onClick={() => void handleFile("download")}>
+          Descargar
+        </Button>
+      </div>
+    </>
+  );
 }
 
 function getChecklistCompletionWarning(mantenimiento: MantenimientoRecord | null) {
@@ -1729,7 +1790,6 @@ export function MantenimientosWorkbench({
                           ) : (
                             <div className="grid gap-3 md:grid-cols-2">
                               {item.evidencias.map((evidencia) => {
-                                const url = evidencia.archivo?.url_publica ?? null;
                                 const contentType = evidencia.archivo?.content_type ?? null;
                                 return (
                                   <Card key={evidencia.id_checklist_evidencia} className="border-slate-200 p-3">
@@ -1755,49 +1815,19 @@ export function MantenimientosWorkbench({
                                         </span>
                                       </div>
 
-                                      <div className="overflow-hidden rounded-2xl border border-slate-200 bg-slate-50">
-                                        {url && isImageFile(contentType) ? (
-                                          <img
-                                            src={url}
-                                            alt={evidencia.archivo?.nombre_original ?? "Evidencia del rubro"}
-                                            className="h-32 w-full object-cover"
-                                          />
-                                        ) : (
-                                          <div className="flex h-32 items-center justify-center px-4 text-center text-sm text-slate-500">
-                                            {isPdfFile(contentType)
-                                              ? "PDF listo para ver o descargar"
-                                              : "Vista previa no disponible para este archivo"}
-                                          </div>
+                                      <ArchivoOrden
+                                        key={evidencia.id_archivo}
+                                        contentType={contentType}
+                                        filename={evidencia.archivo?.nombre_original || `checklist-${evidencia.id_checklist_evidencia}`}
+                                        onError={setDetailError}
+                                        request={() => getDescargaChecklistEvidenciaRequest(
+                                          selectedMaintenance.id_mantenimiento,
+                                          item.id_item,
+                                          evidencia.id_checklist_evidencia
                                         )}
-                                      </div>
+                                      />
 
                                       <div className="flex flex-wrap gap-2">
-                                        {url ? (
-                                          <>
-                                            <a href={url} rel="noopener noreferrer" target="_blank">
-                                              <Button type="button" variant="secondary">
-                                                Ver
-                                              </Button>
-                                            </a>
-                                            <a
-                                              href={url}
-                                              rel="noopener noreferrer"
-                                              target="_blank"
-                                              download={
-                                                evidencia.archivo?.nombre_original ??
-                                                `checklist-${evidencia.id_checklist_evidencia}`
-                                              }
-                                            >
-                                              <Button type="button" variant="ghost">
-                                                Descargar
-                                              </Button>
-                                            </a>
-                                          </>
-                                        ) : (
-                                          <span className="rounded-full bg-slate-100 px-3 py-2 text-xs font-medium text-slate-500">
-                                            Sin URL disponible
-                                          </span>
-                                        )}
                                         {canOperate ? (
                                           <>
                                             <Button
@@ -1858,7 +1888,6 @@ export function MantenimientosWorkbench({
                   <div className="grid gap-3 md:grid-cols-2">
                     {selectedMaintenance.archivos.map((archivo) => {
                       const contentType = archivo.archivo?.content_type ?? null;
-                      const url = archivo.archivo?.url_publica ?? null;
                       return (
                         <Card key={archivo.id_mantenimiento_archivo} className="border-slate-200 p-4">
                           <div className="space-y-3">
@@ -1881,21 +1910,16 @@ export function MantenimientosWorkbench({
                               </span>
                             </div>
 
-                            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-slate-50">
-                              {url && isImageFile(contentType) ? (
-                                <img
-                                  src={url}
-                                  alt={archivo.archivo?.nombre_original ?? "Archivo de mantenimiento"}
-                                  className="h-40 w-full object-cover"
-                                />
-                              ) : (
-                                <div className="flex h-40 items-center justify-center px-4 text-center text-sm text-slate-500">
-                                  {isPdfFile(contentType)
-                                    ? "PDF listo para ver o descargar"
-                                    : "Vista previa no disponible para este archivo"}
-                                </div>
+                            <ArchivoOrden
+                              key={archivo.id_archivo}
+                              contentType={contentType}
+                              filename={archivo.archivo?.nombre_original || `mantenimiento-${archivo.id_mantenimiento_archivo}`}
+                              onError={setDetailError}
+                              request={() => getDescargaMantenimientoArchivoRequest(
+                                selectedMaintenance.id_mantenimiento,
+                                archivo.id_mantenimiento_archivo
                               )}
-                            </div>
+                            />
 
                             <div className="text-sm text-slate-600">
                               <div>MIME: {contentType ?? "Sin dato"}</div>
@@ -1903,32 +1927,6 @@ export function MantenimientosWorkbench({
                             </div>
 
                             <div className="flex flex-wrap gap-2">
-                              {url ? (
-                                <>
-                                  <a href={url} rel="noopener noreferrer" target="_blank">
-                                    <Button type="button" variant="secondary">
-                                      Ver
-                                    </Button>
-                                  </a>
-                                  <a
-                                    href={url}
-                                    rel="noopener noreferrer"
-                                    target="_blank"
-                                    download={
-                                      archivo.archivo?.nombre_original ??
-                                      `mantenimiento-${archivo.id_mantenimiento_archivo}`
-                                    }
-                                  >
-                                    <Button type="button" variant="ghost">
-                                      Descargar
-                                    </Button>
-                                  </a>
-                                </>
-                              ) : (
-                                <span className="rounded-full bg-slate-100 px-3 py-2 text-xs font-medium text-slate-500">
-                                  Sin URL disponible
-                                </span>
-                              )}
                               {canOperate ? (
                                 <>
                                   <Button type="button" variant="ghost" onClick={() => openEditArchivoModal(archivo)}>

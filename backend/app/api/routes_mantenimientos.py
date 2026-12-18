@@ -8,6 +8,7 @@ from app.api.deps_auth import (
     require_admin_or_mantenimiento,
     require_mantenimiento,
 )
+from app.api.routes_documentos import respuesta_descarga
 from app.crud.crud_mantenimientos import (
     archivo_storage_exists,
     caja_exists,
@@ -33,7 +34,7 @@ from app.crud.crud_mantenimientos import (
 )
 from app.crud.crud_viajes import get_cajas_disponibles, get_trailers_disponibles
 from app.db.deps import get_db
-from app.models.models import Usuario
+from app.models.models import Mantenimiento, Usuario
 from app.schemas.mantenimiento import (
     EntidadMantenimientoTipo,
     MantenimientoArchivoCreate,
@@ -272,6 +273,18 @@ def list_mantenimiento_archivos(
     return get_mantenimiento_archivos(db, mantenimiento_id, solo_activos=solo_activos)
 
 
+@router.get("/{mantenimiento_id}/archivos/{mantenimiento_archivo_id}/descarga", response_model=dict[str, str])
+def descargar_archivo_mantenimiento(
+    mantenimiento_archivo_id: int,
+    mantenimiento: Mantenimiento = Depends(get_mantenimiento),
+    db: Session = Depends(get_db),
+):
+    registro = get_mantenimiento_archivo_by_id(db, mantenimiento.id_mantenimiento, mantenimiento_archivo_id)
+    if registro is None:
+        raise HTTPException(status_code=404, detail="Archivo de mantenimiento no encontrado")
+    return respuesta_descarga(registro.archivo)
+
+
 @router.post(
     "/{mantenimiento_id}/archivos",
     response_model=MantenimientoArchivoResponse,
@@ -389,6 +402,24 @@ def list_checklist_item_evidencias(
             detail="El item de checklist no pertenece al mantenimiento especificado",
         )
     return get_checklist_item_evidencias(db, mantenimiento_id, item_id, solo_activos=solo_activos)
+
+
+@router.get(
+    "/{mantenimiento_id}/checklist/{item_id}/evidencias/{checklist_evidencia_id}/descarga",
+    response_model=dict[str, str],
+)
+def descargar_evidencia_checklist(
+    item_id: int,
+    checklist_evidencia_id: int,
+    mantenimiento: Mantenimiento = Depends(get_mantenimiento),
+    db: Session = Depends(get_db),
+):
+    evidencia = get_checklist_item_evidencia_by_id(
+        db, mantenimiento.id_mantenimiento, item_id, checklist_evidencia_id
+    )
+    if evidencia is None:
+        raise HTTPException(status_code=404, detail="Evidencia del rubro no encontrada")
+    return respuesta_descarga(evidencia.archivo)
 
 
 @router.post(
