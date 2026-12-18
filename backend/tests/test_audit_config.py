@@ -14,6 +14,7 @@ def make_settings(**overrides) -> Settings:
         "app_env": "development",
         "environment": None,
         "secret_key": "change-me-in-production",
+        "bootstrap_admin_enabled": False,
         "audit_enabled": False,
         "audit_ip_hmac_key": None,
     }
@@ -37,14 +38,15 @@ def test_audit_can_be_enabled_without_key_outside_production():
     assert make_settings(audit_enabled=True).audit_ip_hmac_key is None
 
 
-def test_disabled_audit_does_not_require_hmac_key_in_production():
-    config = make_settings(
-        app_env="production",
-        secret_key=PRODUCTION_SECRET,
-        audit_enabled=False,
-    )
-
-    assert config.audit_ip_hmac_key is None
+def test_disabled_audit_is_rejected_in_production():
+    with pytest.raises(ValidationError, match="AUDIT_ENABLED"):
+        make_settings(
+            app_env="production",
+            secret_key=PRODUCTION_SECRET,
+            audit_enabled=False,
+            audit_ip_hmac_key="a" * 32,
+            strict_evidence_validation=True,
+        )
 
 
 @pytest.mark.parametrize("value", [None, "", "   ", "short-key"])
@@ -55,6 +57,7 @@ def test_enabled_audit_rejects_missing_empty_or_short_key_in_production(value):
             secret_key=PRODUCTION_SECRET,
             audit_enabled=True,
             audit_ip_hmac_key=value,
+            strict_evidence_validation=True,
         )
 
 
@@ -64,6 +67,7 @@ def test_audit_hmac_minimum_is_measured_in_utf8_bytes():
         secret_key=PRODUCTION_SECRET,
         audit_enabled=True,
         audit_ip_hmac_key="á" * 16,
+        strict_evidence_validation=True,
     )
 
     assert isinstance(config.audit_ip_hmac_key, SecretStr)
@@ -85,6 +89,7 @@ def test_audit_hmac_enforces_exact_utf8_byte_boundary(value, accepted):
         "secret_key": PRODUCTION_SECRET,
         "audit_enabled": True,
         "audit_ip_hmac_key": value,
+        "strict_evidence_validation": True,
     }
     if accepted:
         assert make_settings(**kwargs).audit_ip_hmac_key.get_secret_value() == value
@@ -100,6 +105,7 @@ def test_environment_also_enables_production_audit_validation():
             environment="production",
             secret_key=PRODUCTION_SECRET,
             audit_enabled=True,
+            strict_evidence_validation=True,
         )
 
 
@@ -119,6 +125,9 @@ def test_production_detection_uses_either_existing_indicator(
         app_env=app_env,
         environment=environment,
         secret_key=PRODUCTION_SECRET,
+        audit_enabled=True,
+        audit_ip_hmac_key="a" * 32,
+        strict_evidence_validation=True,
     )
     assert config.is_production_environment() is expected
 

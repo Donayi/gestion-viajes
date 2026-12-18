@@ -199,17 +199,24 @@ class Settings(BaseSettings):
                     "distinta al valor por defecto y de al menos 32 caracteres."
                 )
 
-            if self.audit_enabled:
-                audit_key = (
-                    self.audit_ip_hmac_key.get_secret_value()
-                    if self.audit_ip_hmac_key is not None
-                    else ""
+            if self.bootstrap_admin_enabled:
+                raise ValueError("BOOTSTRAP_ADMIN_ENABLED debe ser false en producción.")
+            if not self.audit_enabled:
+                raise ValueError("AUDIT_ENABLED debe ser true en producción.")
+
+            audit_key = (
+                self.audit_ip_hmac_key.get_secret_value()
+                if self.audit_ip_hmac_key is not None
+                else ""
+            )
+            if len(audit_key.encode("utf-8")) < 32:
+                raise ValueError(
+                    "AUDIT_IP_HMAC_KEY es obligatoria cuando la auditoría está "
+                    "activa en producción y debe tener al menos 32 bytes UTF-8."
                 )
-                if len(audit_key.encode("utf-8")) < 32:
-                    raise ValueError(
-                        "AUDIT_IP_HMAC_KEY es obligatoria cuando la auditoría está "
-                        "activa en producción y debe tener al menos 32 bytes UTF-8."
-                    )
+
+            if not self.strict_evidence_validation:
+                raise ValueError("STRICT_EVIDENCE_VALIDATION debe ser true en producción.")
 
         return self
 
@@ -219,6 +226,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_file=".env",
+        hide_input_in_errors=True,
         extra="ignore"
     )
 
