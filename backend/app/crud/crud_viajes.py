@@ -24,7 +24,7 @@ from app.models.models import (
     Viaje,
 )
 from app.core.config import settings
-from app.core.storage_r2 import build_public_file_url, verificar_objeto_r2
+from app.core.storage_r2 import verificar_objeto_r2
 from app.crud.viajes_helpers import (
     _generate_next_viaje_folio,
     _get_ultimo_evento_operativo_por_tipo,
@@ -446,9 +446,6 @@ def create_archivo_storage_upload(
         extension=extension,
         content_type=content_type,
         size_bytes=size_bytes,
-        url_publica=(
-            build_public_file_url(file_key)
-        ),
         subido_por=subido_por,
         id_viaje=id_viaje,
     )

@@ -59,7 +59,6 @@ export type MantenimientoChecklistEvidenciaRecord = {
     nombre_guardado: string | null;
     extension: string | null;
     content_type: string | null;
-    url_publica: string | null;
   } | null;
 };
 
@@ -80,7 +79,6 @@ export type MantenimientoArchivoRecord = {
     nombre_guardado: string | null;
     extension: string | null;
     content_type: string | null;
-    url_publica: string | null;
   } | null;
 };
 

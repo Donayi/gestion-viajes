@@ -302,3 +302,57 @@ def test_descarga_fuera_de_orden_o_item_no_consulta_r2(caso, ordenes, flujo):
 ])
 def test_descarga_mantenimiento_errores_r2(caso, ordenes, flujo, fase, error, estado):
     _comprobar_error_r2(caso, ordenes.ruta(flujo), fase, error, estado)
+
+
+def test_listados_omiten_url_publica_historica(caso, ordenes, db_session):
+    prueba = caso.archivo("prueba")
+    prueba.bucket = "mock-viajes"
+    db_session.add(prueba)
+    db_session.commit()
+    db_session.expire_all()
+
+    viaje = f"/viajes/{caso.viaje.id_viaje}"
+    orden = f"/mantenimientos/{ordenes.orden.id_mantenimiento}"
+    item_id = ordenes.registros["checklist"].id_item
+    for ruta, nombre in (
+        (f"{viaje}/evidencias", "historica"),
+        (f"{viaje}/operador-actual/documentos", "operador"),
+        ("/documentos", "trailer"),
+        (f"{orden}/archivos", "general"),
+        (f"{orden}/checklist/{item_id}/evidencias", "checklist"),
+        ("/viajes/archivos-prueba", "prueba"),
+    ):
+        respuesta = caso.http.get(ruta, headers=caso.headers("ADMIN"))
+        assert respuesta.status_code == 200, (ruta, respuesta.text)
+        assert '"url_publica"' not in respuesta.text, ruta
+        assert "https://publica.invalid/no-usar" not in respuesta.text, ruta
+        archivos = respuesta.json()
+        if ruta != "/viajes/archivos-prueba":
+            archivos = [fila["archivo"] for fila in archivos if fila["archivo"]]
+        archivo = db_session.query(ArchivoStorage).filter_by(file_key=f"pruebas/{nombre}.pdf").one()
+        assert archivo.url_publica == "https://publica.invalid/no-usar"
+        assert archivo.id_archivo in [a["id_archivo"] for a in archivos], ruta
+
+
+def test_presign_upload_persiste_archivo_sin_url_publica(caso, db_session, monkeypatch):
+    monkeypatch.setattr(storage_r2.settings, "r2_public_base_url", "https://publica.invalid")
+    monkeypatch.setattr(storage_r2.settings, "r2_bucket", "bucket-prueba")
+    respuesta = caso.http.post(
+        "/evidencias/presign-upload", headers=caso.headers("ADMIN"),
+        json={"filename": "prueba.pdf", "content_type": "application/pdf",
+              "size_bytes": 123, "id_viaje": caso.viaje.id_viaje},
+    )
+    assert respuesta.status_code == 201, respuesta.text
+    datos = respuesta.json()
+    assert datos["upload_url"] == "https://storage.invalid/temporal"
+    assert "url_publica" not in datos
+    db_session.expire_all()
+    archivo = db_session.get(ArchivoStorage, datos["id_archivo"])
+    assert archivo is not None
+    assert archivo.file_key == datos["file_key"]
+    assert archivo.url_publica is None
+    caso.r2.generate_presigned_url.assert_called_once_with(
+        ClientMethod="put_object",
+        Params={"Bucket": "bucket-prueba", "Key": archivo.file_key, "ContentType": "application/pdf"},
+        ExpiresIn=storage_r2.settings.r2_presign_expiration_seconds,
+    )

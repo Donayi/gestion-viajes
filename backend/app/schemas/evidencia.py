@@ -1,8 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, model_validator
-
-from app.core.storage_r2 import build_public_file_url
+from pydantic import BaseModel, ConfigDict
 
 
 class ViajeEvidenciaBase(BaseModel):
@@ -38,13 +36,6 @@ class ArchivoStorageResumenResponse(BaseModel):
     nombre_guardado: str | None = None
     extension: str | None = None
     content_type: str | None = None
-    url_publica: str | None = None
-
-    @model_validator(mode="after")
-    def completar_url_publica(self) -> "ArchivoStorageResumenResponse":
-        if self.url_publica is None:
-            self.url_publica = build_public_file_url(self.file_key)
-        return self
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -83,14 +74,7 @@ class ArchivoStoragePruebaResponse(BaseModel):
     nombre_guardado: str | None = None
     extension: str | None = None
     content_type: str | None = None
-    url_publica: str | None = None
     created_at: datetime
-
-    @model_validator(mode="after")
-    def completar_url_publica(self) -> "ArchivoStoragePruebaResponse":
-        if self.url_publica is None:
-            self.url_publica = build_public_file_url(self.file_key)
-        return self
 
     model_config = ConfigDict(from_attributes=True)
 

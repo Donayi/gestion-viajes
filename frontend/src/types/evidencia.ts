@@ -46,6 +46,5 @@ export type EvidenciaResponse = {
     nombre_guardado: string | null;
     extension: string | null;
     content_type: string | null;
-    url_publica: string | null;
   } | null;
 };
