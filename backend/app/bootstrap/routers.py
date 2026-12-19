@@ -2,6 +2,7 @@ from fastapi import FastAPI
 
 from app.api.routes_alertas import router as alertas_router
 from app.api.routes_auth import router as auth_router
+from app.api.routes_bitacora import router as bitacora_router
 from app.api.routes_cajas import router as cajas_router
 from app.api.routes_clientes import router as clientes_router
 from app.api.routes_documentos import router as documentos_router
@@ -23,6 +24,7 @@ from app.api.routes_viajes import router as viajes_router
 def register_routers(app: FastAPI) -> None:
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(bitacora_router)
     app.include_router(evidencias_router)
     app.include_router(documentos_router)
     app.include_router(dashboard_router)

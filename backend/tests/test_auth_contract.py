@@ -7,8 +7,10 @@ import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
 
+from app.api.deps_auth import require_admin_exacto
 from app.core.security import create_access_token
 from app.db.deps import get_db
+from app.models.models import Rol, Usuario
 
 
 def _build_user(*, user_id: int = 1, username: str = "AdminGeneral", activo: bool = True):
@@ -32,6 +34,43 @@ def _override_db(app):
         yield FakeDbSession()
 
     app.dependency_overrides[get_db] = override_get_db
+
+
+@pytest.mark.parametrize("rol, esperado", [
+    ("ADMIN", 200),
+    ("ADMIN_DOCS", 403),
+    ("OPERADOR", 403),
+    (None, 401),
+])
+def test_require_admin_exacto_usa_rol_vigente(app, db_session, monkeypatch, rol, esperado):
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_session)
+
+    @app.get("/test/admin-exacto")
+    def protegido(user=Depends(require_admin_exacto)):
+        return {"id_usuario": user.id_usuario}
+
+    headers = {}
+    if rol is not None:
+        usuario = Usuario(
+            username="admin_prueba", nombre="Admin", apellido="Prueba", activo=True,
+            password_hash="not-used", rol=Rol(nombre=rol, descripcion="Prueba"),
+        )
+        db_session.add(usuario)
+        db_session.flush()
+        usuario_id = usuario.id_usuario
+        db_session.expire_all()
+        # El token declara ADMIN incluso cuando el rol vigente ya es otro.
+        token = create_access_token({"sub": str(usuario_id), "role": "ADMIN"})
+        headers["Authorization"] = f"Bearer {token}"
+
+    response = TestClient(app).get("/test/admin-exacto", headers=headers)
+    assert response.status_code == esperado
+    if esperado == 200:
+        assert response.json() == {"id_usuario": usuario_id}
+    elif esperado == 403:
+        assert response.json() == {"detail": "No tienes permisos para acceder a este recurso"}
+    else:
+        assert response.headers["www-authenticate"] == "Bearer"
 
 
 def test_auth_login_valid_returns_bearer_token(app, monkeypatch):
