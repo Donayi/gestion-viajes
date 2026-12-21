@@ -4,6 +4,10 @@ export function isAdmin(user: CurrentUser | null) {
   return user?.rol?.startsWith("ADMIN") ?? false;
 }
 
+export function canSeeBitacora(user: CurrentUser | null) {
+  return user?.rol?.trim().toUpperCase() === "ADMIN";
+}
+
 export function isOperador(user: CurrentUser | null) {
   return user?.rol === "OPERADOR";
 }
