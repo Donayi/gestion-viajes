@@ -66,6 +66,13 @@ class Settings(BaseSettings):
     backup_temp_retention_hours: int = Field(default=24, gt=0)
     backup_max_package_entries: int = Field(default=16, gt=0)
     backup_stream_chunk_bytes: int = Field(default=1024 * 1024, gt=0)
+    restore_recovery_enabled: bool = False
+    restore_recovery_database_url: SecretStr | None = None
+    restore_recovery_expected_host: str = ""
+    restore_recovery_expected_port: int = Field(default=5432, ge=1, le=65535)
+    restore_recovery_expected_database: str = ""
+    restore_recovery_expected_user: str = ""
+    restore_recovery_expected_system_identifier: str = ""
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod
