@@ -16,6 +16,8 @@ function AdminNavigationContent({
   pathname: string;
   onNavigate?: () => void;
 }) {
+  const { user } = useSession();
+
   return (
     <nav className="flex flex-1 flex-col gap-6 overflow-y-auto px-5 py-6">
       {adminNavigationSections.map((section) => (
@@ -25,6 +27,8 @@ function AdminNavigationContent({
           </p>
           <div className="space-y-1.5">
             {section.items.map((item) => {
+              if (item.canSee && !item.canSee(user)) return null;
+
               const Icon = item.icon;
               const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
 

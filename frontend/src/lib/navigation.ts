@@ -8,6 +8,7 @@ import {
   FileText,
   Home,
   HardDriveDownload,
+  History,
   IdCard,
   KeyRound,
   ListChecks,
@@ -20,10 +21,14 @@ import {
   Users
 } from "lucide-react";
 
+import { canSeeBitacora } from "@/lib/permissions";
+import type { CurrentUser } from "@/types/auth";
+
 export type NavigationItem = {
   href: string;
   label: string;
   icon: LucideIcon;
+  canSee?: (user: CurrentUser | null) => boolean;
 };
 
 export type NavigationSection = {
@@ -56,6 +61,7 @@ export const adminNavigationSections: NavigationSection[] = [
     items: [
       { href: "/admin/roles", label: "Roles", icon: KeyRound },
       { href: "/admin/usuarios", label: "Usuarios", icon: Users },
+      { href: "/admin/bitacora", label: "Bitácora de movimientos", icon: History, canSee: canSeeBitacora },
       { href: "/admin/operadores", label: "Operadores", icon: IdCard },
       { href: "/admin/clientes", label: "Clientes", icon: Building2 },
       { href: "/admin/trailers", label: "Tráilers", icon: Truck },
