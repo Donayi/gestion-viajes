@@ -3,13 +3,28 @@ name: gestion_viajes_tests
 services:
   db_test:
     image: postgres:16
-    container_name: logistica_db_test
+    container_name: ${TEST_DB_CONTAINER_NAME:-logistica_db_test}
     environment:
       POSTGRES_USER: logistica_test_user
       POSTGRES_PASSWORD: logistica_test_password
       POSTGRES_DB: logistica_test
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U logistica_test_user -d logistica_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  db_restore_test:
+    profiles: ["restore"]
+    image: postgres:16
+    environment:
+      POSTGRES_USER: restore_test_user
+      POSTGRES_PASSWORD: restore_test_password
+      POSTGRES_DB: logistica_restore_test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U restore_test_user -d logistica_restore_test"]
       interval: 2s
       timeout: 3s
       retries: 15
