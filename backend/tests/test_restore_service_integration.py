@@ -3,6 +3,7 @@
 import os
 import subprocess
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -21,33 +22,33 @@ from app.services import backup_service, restore_executor as executor, restore_s
 from app.services.backup_package import sha256_file
 
 
-def _cluster(engine, host, database, user):
-    url = engine.url
+def _check_url(url, host, database, user):
     assert url.drivername == "postgresql+psycopg" and not url.query
     assert (url.host, url.port, url.database, url.username) == (host, 5432, database, user)
+
+
+def _cluster(conn, database, user):
+    row = conn.exec_driver_sql(
+        "SELECT current_database(), current_user, inet_server_port(), "
+        "current_setting('server_version_num')::int, system_identifier "
+        "FROM pg_control_system()"
+    ).one()
+    assert row[:3] == (database, user, 5432)
+    assert 160000 <= row[3] < 170000
+    return row[4]
+
+
+def _ephemeral(stack, admin, cluster):
+    url = admin.engine.url
+    name = "h415_" + uuid4().hex
+    admin.exec_driver_sql(f'CREATE DATABASE "{name}" TEMPLATE template0')
+    stack.callback(admin.exec_driver_sql, f'DROP DATABASE "{name}"')
+    engine = create_engine(url.set(database=name), poolclass=NullPool)
+    stack.callback(engine.dispose)
+    _check_url(engine.url, url.host, name, url.username)
     with engine.connect() as conn:
-        row = conn.exec_driver_sql(
-            "SELECT current_database(), current_user, inet_server_port(), "
-            "current_setting('server_version_num')::int, system_identifier "
-            "FROM pg_control_system()"
-        ).one()
-        assert row[:3] == (database, user, 5432)
-        assert 160000 <= row[3] < 170000
-        return row[4]
-
-
-def _preflight(source, target):
-    origin = _cluster(source, "db_test", "logistica_test", "logistica_test_user")
-    destination = _cluster(target, "db_restore_test", "logistica_restore_test", "restore_test_user")
-    assert origin != destination
-    with target.connect() as conn:
-        assert not conn.exec_driver_sql(
-            "SELECT 1 FROM pg_namespace WHERE nspname NOT IN ('public', 'information_schema') "
-            "AND nspname !~ '^pg_' UNION ALL "
-            "SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace UNION ALL "
-            "SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace"
-        ).first()
-    return origin, destination
+        assert _cluster(conn, name, url.username) == cluster
+    return engine
 
 
 def _state(engine):
@@ -68,16 +69,41 @@ def _public_oid(target):
 
 
 @pytest.fixture
-def prepared_restore(tmp_path, monkeypatch):
+def isolated_databases():
     if os.getenv("RUN_ISOLATED_RESTORE") != "1":
         pytest.skip("Requiere perfil restore")
     assert os.environ["APP_ENV"] == "test"
-    source = create_engine(make_url(os.environ["TEST_DATABASE_URL"]), poolclass=NullPool)
-    target = create_engine(
-        "postgresql+psycopg://restore_test_user:restore_test_password@db_restore_test:5432/logistica_restore_test",
-        poolclass=NullPool,
-    )
-    clusters = _preflight(source, target)
+    assert not any(key.startswith("PG") and value for key, value in os.environ.items())
+    with ExitStack() as stack:
+        def admin(url, host, database, user):
+            _check_url(url, host, database, user)
+            engine = create_engine(url, poolclass=NullPool, isolation_level="AUTOCOMMIT")
+            stack.callback(engine.dispose)
+            conn = stack.enter_context(engine.connect())
+            return conn, _cluster(conn, database, user)
+
+        src, origin = admin(make_url(os.environ["TEST_DATABASE_URL"]),
+                            "db_test", "logistica_test", "logistica_test_user")
+        dst, destination = admin(
+            make_url("postgresql+psycopg://restore_test_user:restore_test_password@db_restore_test:5432/logistica_restore_test"),
+            "db_restore_test", "logistica_restore_test", "restore_test_user",
+        )
+        assert origin != destination
+        source = _ephemeral(stack, src, origin)
+        target = _ephemeral(stack, dst, destination)
+        with target.connect() as conn:
+            assert not conn.exec_driver_sql(
+                "SELECT 1 FROM pg_namespace WHERE nspname NOT IN ('public', 'information_schema') "
+                "AND nspname !~ '^pg_' UNION ALL "
+                "SELECT 1 FROM pg_class WHERE relnamespace = 'public'::regnamespace UNION ALL "
+                "SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace"
+            ).first()
+        yield source, target, destination
+
+
+@pytest.fixture
+def prepared_restore(tmp_path, monkeypatch, isolated_databases):
+    source, target, destination = isolated_databases
     monkeypatch.setattr(schema_bootstrap, "engine", source)
     schema_bootstrap.run_schema_bootstrap()
     parent, child = uuid4(), uuid4()
@@ -98,15 +124,15 @@ def prepared_restore(tmp_path, monkeypatch):
     assert {row.id_evento: row.evento_relacionado_id for row in events} == {parent: None, child: parent}
     assert sequence == (41, True)
     config = settings.model_copy(update={
-        "database_url": os.environ["TEST_DATABASE_URL"],
+        "database_url": source.url.render_as_string(hide_password=False),
         "backup_temp_dir": tmp_path / "work",
         "backup_storage_dir": tmp_path / "storage",
         "restore_recovery_enabled": True,
         "restore_recovery_database_url": SecretStr(target.url.render_as_string(hide_password=False)),
         "restore_recovery_expected_host": "db_restore_test",
         "restore_recovery_expected_user": "restore_test_user",
-        "restore_recovery_expected_database": "logistica_restore_test",
-        "restore_recovery_expected_system_identifier": str(clusters[1]),
+        "restore_recovery_expected_database": target.url.database,
+        "restore_recovery_expected_system_identifier": str(destination),
         "backup_operation_timeout_seconds": 30,
     })
     with Session(source) as db:

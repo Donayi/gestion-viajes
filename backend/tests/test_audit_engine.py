@@ -1,3 +1,4 @@
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
@@ -70,6 +71,66 @@ def setup_engine(monkeypatch):
         session_factory=factory,
     )
     return engine, functional, independent, factory, create
+
+
+@pytest.mark.parametrize("outcome", ["FALLIDO", "RECHAZADO"])
+def test_control_outcome_flushes_without_commit(setup_engine, outcome):
+    engine, session, _, factory, create = setup_engine
+    with engine.operation(session, build_system_audit_context()) as audit:
+        result = audit.control_outcome(resultado=outcome, error_codigo="RESTORE_FAILED", **DATA)
+        with pytest.raises(AuditTransactionError):
+            audit.success(**DATA)
+    assert create.call_args.args[1].resultado == outcome
+    assert not result.committed
+    factory.assert_not_called()
+    session.commit.assert_not_called()
+    session.rollback.assert_not_called()
+
+
+class UndefinedOffset(tzinfo):
+    def utcoffset(self, dt):
+        return None
+
+
+@pytest.mark.parametrize("outcome,stamp,valid", [
+    ("RECHAZADO", datetime(2026, 1, 1, tzinfo=UTC), True),
+    ("RECHAZADO", datetime(2026, 1, 1), False),
+    ("FALLIDO", datetime(2026, 1, 1, tzinfo=UTC), False),
+    ("FALLIDO", None, True),
+    ("RECHAZADO", datetime(2026, 1, 1, tzinfo=UndefinedOffset()), False),
+    ("RECHAZADO", datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=-6))), True),
+    ("RECHAZADO", "2026-01-01T00:00:00Z", False),
+    ("RECHAZADO", 1767225600, False),
+    ("RECHAZADO", date(2026, 1, 1), False),
+])
+def test_B2_005_control_time(setup_engine, outcome, stamp, valid):
+    engine, session, _, factory, create = setup_engine
+    engine._event = Mock(wraps=engine._event)
+    audit = engine.operation(session, build_system_audit_context())
+    kwargs = dict(DATA, resultado=outcome, error_codigo="DENIED", evaluated_at=stamp)
+    if valid:
+        audit.control_outcome(**kwargs)
+        assert create.call_args.args[1].ocurrido_at == stamp
+        if stamp is not None:
+            assert create.call_args.args[1].ocurrido_at.utcoffset() == stamp.utcoffset()
+    else:
+        with pytest.raises(AuditPayloadError):
+            audit.control_outcome(**kwargs)
+        assert not audit.attempted
+        engine._event.assert_not_called()
+        create.assert_not_called()
+    session.commit.assert_not_called()
+    session.rollback.assert_not_called()
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("code", ["", "   ", None])
+def test_control_outcome_requires_error_code(setup_engine, code):
+    engine, session, _, _, create = setup_engine
+    with pytest.raises(AuditPayloadError):
+        with engine.operation(session, build_system_audit_context()) as audit:
+            audit.control_outcome(resultado="FALLIDO", error_codigo=code, **DATA)
+    create.assert_not_called()
 
 
 def test_required_disabled_is_rejected_before_mutation(setup_engine):

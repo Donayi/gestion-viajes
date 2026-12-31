@@ -13,6 +13,34 @@ El sistema implementa reglas operativas reales del negocio logístico.
 
 ---
 
+## Restauración aislada de respaldos
+
+**Estado experimental.** El arranque ordinario mantiene la restauración deshabilitada.
+La validación local utiliza el frontend real, FastAPI y dos clústeres PostgreSQL 16
+desechables. El paquete incluye datos funcionales y metadatos de evidencias.
+**Los objetos binarios de Cloudflare R2 y el esquema de control no forman parte del respaldo.**
+
+En el laboratorio autorizado, `infra/compose.i3.yml` complementa `infra/compose.test.yml`
+y `infra/compose.test.g1-tls.yml`. El proceso dedicado `backend/local_restore.py`
+requiere habilitación explícita y credenciales efímeras. Prepara un respaldo sintético
+con el generador real y un destino aislado de un solo uso. La interfaz local se sirve
+en `http://127.0.0.1:3103` y la API en `http://127.0.0.1:8103`.
+
+1. Iniciar sesión como ADMIN activo y abrir **Administración → Respaldos**.
+2. Elegir **Restaurar** en un respaldo compatible, revisar el destino aislado y volver a introducir la contraseña.
+3. Escribir manualmente la frase exacta antes de su vencimiento y confirmar una vez.
+4. Consultar el avance. HTTP 202 confirma la admisión. Para acreditar éxito se requiere **FINALIZADA / VERIFICADA** sin revisión pendiente.
+
+Al recargar la misma pestaña, el cliente recupera el identificador de operación y solicita
+el estado con autorización vigente. Ante una admisión incierta o revisión obligatoria,
+no repetir el envío. Solicitar revisión del expediente. El cliente no guarda la contraseña
+de reautenticación ni el token del desafío en el almacenamiento del navegador.
+
+La aceptación I.3 confirmó cero diferencias en 27 tablas y 26 secuencias. La regresión
+final registró 1.752 pruebas aprobadas en 39 archivos. **K04 sigue abierto para producción.**
+Consultar la [arquitectura T0–T4](AI_CONTEXT.md#fronteras-de-control-t0t4),
+el [historial técnico](AI_CONTEXT.md#historial-técnico) y el [roadmap](AI_CONTEXT.md#roadmap).
+
 ## 🧠 Arquitectura
 
 * **Backend:** FastAPI

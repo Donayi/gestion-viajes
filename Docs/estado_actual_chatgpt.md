@@ -1,5 +1,24 @@
 # 📊 Estado Actual del Proyecto (Generado con ChatGPT)
 
+## 3.I.4 · Estado de restauración al 31 de diciembre de 2026
+
+El flujo experimental desde Administración → Respaldos se validó con el coordinador
+T0–T4 y un escritor PostgreSQL 16 con TLS en un clúster independiente. Se rechazaron
+la contraseña y la frase incorrectas. El resultado FINALIZADA / VERIFICADA persistió
+tras recargar y se retiró la acción al ocuparse el destino. La comparación independiente
+de 27 tablas y 26 secuencias por clúster arrojó cero diferencias. El paquete excluye
+los objetos binarios de Cloudflare R2.
+
+La regresión final comunicada cubrió 39 archivos en 465,03 segundos, con 1.752 pruebas
+aprobadas, ninguna fallida u omitida y 169 advertencias. Las incidencias intermitentes
+H51, H72 y H73 no reaparecieron en esa ejecución. Su causa raíz sigue sin demostrarse.
+
+La restauración productiva permanece deshabilitada. K04 sigue abierto por la custodia
+de claves, las políticas confiables, la recuperación si se pierde la evidencia de T3 entre el commit físico y la persistencia confirmada de T4, la provisión
+del destino y la activación controlada. Véanse el [historial técnico](../AI_CONTEXT.md#historial-técnico)
+y el [roadmap](../AI_CONTEXT.md#roadmap). Los apartados siguientes conservan el contexto
+histórico de los demás módulos.
+
 ## 🧠 Contexto General
 
 Este proyecto fue diseñado iterativamente con enfoque en:

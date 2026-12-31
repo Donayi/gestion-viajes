@@ -14,6 +14,9 @@ MAX_PAGE_SIZE = 100
 def create_bitacora_evento(
     db: Session,
     evento_in: BitacoraEventoCreateInternal,
+    *, admission_id: UUID | None = None, claim_event_id: UUID | None = None,
+    authorization_id: UUID | None = None,
+    terminal_id: UUID | None = None,
 ) -> BitacoraEvento:
     actor = evento_in.actor
     entidad = evento_in.entidad
@@ -45,6 +48,35 @@ def create_bitacora_evento(
         error_mensaje=evento_in.error_mensaje,
         schema_version=evento_in.schema_version,
     )
+    if terminal_id is not None:
+        if (any(x is not None for x in (admission_id, claim_event_id, authorization_id))
+                or terminal_id.version != 4 or evento.accion != "RESTAURACION_RESULTADO_REGISTRADO"
+                or evento.modulo != "RESPALDOS" or evento.resultado not in ("EXITOSO", "FALLIDO")
+                or evento.actor_tipo != "SISTEMA" or evento.entidad_tipo != "OPERACION_RESPALDO"
+                or evento_in.ocurrido_at is None or evento.evento_relacionado_id is None):
+            raise ValueError("INVALID_TERMINAL_EVENT")
+        evento.id_evento = terminal_id
+    if authorization_id is not None:
+        if (admission_id is not None or claim_event_id is not None or authorization_id.version != 4
+                or evento.accion != "RESTAURACION_EJECUCION_AUTORIZADA" or evento.modulo != "RESPALDOS"
+                or evento.resultado != "EXITOSO" or evento.actor_tipo != "SISTEMA"
+                or evento.entidad_tipo != "OPERACION_RESPALDO" or evento_in.ocurrido_at is None
+                or evento.evento_relacionado_id is None):
+            raise ValueError("INVALID_AUTHORIZATION_EVENT")
+        evento.id_evento = authorization_id
+    if claim_event_id is not None:
+        if (admission_id is not None or claim_event_id.version != 4 or evento.accion != "RESTAURACION_INICIADA"
+                or evento.modulo != "RESPALDOS" or evento.resultado != "EXITOSO" or evento.actor_tipo != "SISTEMA"
+                or evento.entidad_tipo != "OPERACION_RESPALDO" or evento_in.ocurrido_at is None
+                or evento.evento_relacionado_id is None):
+            raise ValueError("INVALID_CLAIM_EVENT")
+        evento.id_evento = claim_event_id
+    if admission_id is not None:
+        if (admission_id.version != 4 or evento.accion != "RESTAURACION_ADMITIDA"
+                or evento.modulo != "RESPALDOS" or evento.resultado != "EXITOSO"
+                or evento.entidad_tipo != "OPERACION_RESPALDO" or evento_in.ocurrido_at is None):
+            raise ValueError("INVALID_ADMISSION_EVENT")
+        evento.id_evento = admission_id
     if evento_in.ocurrido_at is not None:
         evento.ocurrido_at = evento_in.ocurrido_at
     if evento_in.retener_hasta is not None:

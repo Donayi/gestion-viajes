@@ -5,6 +5,8 @@ import { Download, HardDriveDownload, RefreshCw } from "lucide-react";
 
 import { AdminPageHeader } from "@/components/admin/admin-page-header";
 import { AdminTableShell } from "@/components/admin/admin-table-shell";
+import { useSession } from "@/hooks/use-session";
+import { useRestauracion } from "./restauracion";
 import { Button } from "@/components/ui/button";
 import { LoadingState } from "@/components/ui/loading-state";
 import { ApiError } from "@/services/api-client";
@@ -102,6 +104,9 @@ export default function AdminRespaldosPage() {
     }
   };
 
+  const { user } = useSession();
+  const restore = useRestauracion(user?.rol === "ADMIN" ? user.id_usuario : null);
+
   if (loading) return <LoadingState label="Cargando respaldos..." />;
 
   return (
@@ -111,13 +116,14 @@ export default function AdminRespaldosPage() {
         title="Respaldos"
         description="Conserva los datos funcionales, relaciones, catálogos y metadatos necesarios para la operación. Los archivos físicos almacenados en R2 no se incluyen."
         actions={
-          <Button disabled={generating || hasActiveBackup} onClick={() => void generate()} type="button">
+          <Button disabled={generating || hasActiveBackup || process.env.NEXT_PUBLIC_I3_LOCAL === "1"} onClick={() => void generate()} type="button">
             {generating ? <RefreshCw className="h-4 w-4 animate-spin" /> : <HardDriveDownload className="h-4 w-4" />}
             {generating ? "Generando..." : "Generar respaldo"}
           </Button>
         }
       />
 
+      {restore.panel}
       {message ? <div className="rounded-2xl bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{message}</div> : null}
       {error ? <div className="rounded-2xl bg-red-50 px-4 py-3 text-sm text-red-800">{error}</div> : null}
 
@@ -158,6 +164,7 @@ export default function AdminRespaldosPage() {
                       <Download className="h-4 w-4" />
                       {downloadingId === item.id_respaldo ? "Descargando..." : "Descargar"}
                     </Button>
+                    {restore.action(item)}
                   </td>
                 </tr>
               ))}

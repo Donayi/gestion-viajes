@@ -528,8 +528,12 @@ def _prepare_orchestration(monkeypatch, tmp_path, *, fail_dump=False, connection
     monkeypatch.setattr(service, "create_backup_package", fake_create_package)
     monkeypatch.setattr(
         service,
-        "read_backup_manifest",
-        lambda *args, **kwargs: {"format": "dafreq-backup", "totals": {"rows": 7}},
+        "validate_backup_package",
+        lambda *args, **kwargs: SimpleNamespace(
+            valid=True, backup_id=package_calls[0]["backup_id"], format_version=1,
+            manifest={"format": "dafreq-backup", "format_version": 1, "totals": {"rows": 7}},
+            package_size_bytes=package_path.stat().st_size, package_sha256="a" * 64,
+        ),
     )
     monkeypatch.setattr(service, "sha256_file", lambda *args, **kwargs: "a" * 64)
     return config, connection, respaldo, updates, package_calls
@@ -583,6 +587,7 @@ def test_success_uses_backup_package_and_persists_available(monkeypatch, tmp_pat
     assert updates[-1]["table_count"] == 1
     assert updates[-1]["row_count"] == 7
     assert updates[-1]["manifest_json"]["format"] == "dafreq-backup"
+    assert updates[-1]["format_version"] == updates[-1]["manifest_json"]["format_version"] == 1
     assert updates[-1]["postgres_version"] == "16.4"
     assert list(config.backup_temp_dir.iterdir()) == []
 
@@ -640,7 +645,8 @@ def test_update_respaldo_allows_columns_and_rejects_non_persistable_attributes()
         commit=lambda: calls.append("commit"),
         refresh=lambda item: calls.append(("refresh", item)),
     )
-    respaldo = SimpleNamespace(estado="GENERANDO", metodo=lambda: None)
+    respaldo = SimpleNamespace(estado="GENERANDO", metodo=lambda: None,
+                               format_version=1, manifest_json={"format_version": 1})
 
     updated = crud_respaldos.update_respaldo(db, respaldo, estado="DISPONIBLE")
 

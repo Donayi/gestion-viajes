@@ -327,6 +327,55 @@ La API no usa un prefijo global versionado. Swagger queda disponible en `/docs` 
 - Los paquetes se almacenan en un volumen dedicado y solo contienen el esquema
   funcional `public`; `control_respaldo` y los objetos físicos de R2 quedan excluidos.
 
+### Restauración aislada experimental
+
+El arranque ordinario mantiene deshabilitada la restauración. La composición local de
+`backend/local_restore.py` registra los routers reales de autenticación, respaldos y
+restauraciones, con un único esquema de control para el usuario ADMIN y las operaciones.
+El origen y el destino son desechables. El destino reside en otro clúster PostgreSQL 16.
+
+| Contrato HTTP | Función |
+|---|---|
+| `GET /respaldos/restauraciones/disponibilidad` | Filtra los UUID compatibles de la página administrativa. La comprobación física sigue pendiente hasta T2. |
+| `POST /respaldos/{respaldo_id}/restauraciones/desafio` | Reautentica al ADMIN activo y entrega una frase con vencimiento. |
+| `POST /respaldos/{respaldo_id}/restauraciones` | Exige desafío, frase exacta e `Idempotency-Key` UUID v4. Devuelve 202 para una admisión nueva o 200 para una ya confirmada, sin volver a despachar. |
+| `GET /respaldos/restauraciones/{operacion_id}` | Autoriza la consulta y devuelve fase, resultado y revisión a partir del expediente persistente. |
+
+### Fronteras de control T0–T4
+
+| Etapa | Evidencia y condición de avance |
+|---|---|
+| T0 · ADMITIDA | Exige rol literal ADMIN, cuenta activa, JWT vigente y confirmación de un solo uso. Cuando `exp <= ahora` ya no hay autorización. Persiste la operación, el consumo y el evento original V2 juntos. La evidencia independiente de `resultado_json` vincula actor, correlación, solicitud, paquete, manifiesto y política mediante huellas y HMAC con claves separadas. |
+| T1 · RECLAMADA | Tras validar la admisión, toma el bloqueo global y el de fila en READ COMMITTED. Reclama condicionalmente una sola operación pendiente con propietario UUID v4 y evento de inicio. Espera la confirmación de la transacción antes de avanzar. |
+| T2 · INICIO_FISICO_AUTORIZADO | Revalida propietario, evidencia, ADMIN y configuración en otra transacción. Comprueba la reserva y la sesión escritora TLS. Confirma y relee la autorización persistida antes del primer DDL. |
+| T3 · Evidencia del resultado físico | `execute_attested()` genera la evidencia autenticada del resultado físico y la entrega al coordinador para el cierre. |
+| T4 · FINALIZADA | `closure.close()` valida la evidencia de T3, el propietario y la cadena histórica. El cierre registra atómicamente estado, resultado, fecha, revisión, incidencias de limpieza y evento terminal en control. El commit físico del destino es independiente. |
+
+**H8.2 · Reconciliación independiente de solo lectura.** Fuera de T4, `reconcile()` abre
+una sesión nueva, lee una instantánea coherente y valida la cadena autenticada. Puede
+reconocer un cierre confirmado cuya respuesta se perdió. No puede reconstruir evidencia
+física ausente, repetir la ejecución ni deducir abandono por antigüedad.
+
+El plan de un solo consumo liga operación, reclamación, respaldo, formato y configuración.
+Comprueba tamaño, SHA-256, UUID, manifiesto, TOC y perfil de referencia generado desde
+las declaraciones y el bootstrap confiables antes de preparar el candidato. Utiliza
+materiales y herramienta sellados en Linux. El escritor crea estructuras desde el proyecto,
+carga COPY mediante Psycopg y conserva `last_value` e `is_called` de las secuencias.
+No ejecuta el SQL del paquete. Verifica identidad de clúster, base, esquema, rol, OID,
+dirección, puerto, reserva, PID, transacción y TLS `verify-full`. Compara estructura y
+contenido antes del commit y vuelve a verificar desde una conexión independiente.
+
+El resultado del coordinador distingue `NO_INICIADA`, `REVERTIDA`, `VERIFICADA`,
+`APLICADA_NO_VERIFICADA` e `INDETERMINADA`. Una excepción por sí sola no prueba reversión.
+En `INTERRUMPIDA`, `resultado_restauracion` queda en NULL. Una simulación no acredita
+éxito físico. La evidencia ausente, contradictoria o sujeta a revisión conserva el bloqueo.
+Si se pierde la respuesta de admisión o de commit, no hay reenvío automático. El vencimiento
+del JWT después del commit impide entregar el resultado al actor sin revertir lo admitido.
+
+Los paquetes nuevos registran la versión validada del manifiesto al pasar a DISPONIBLE.
+Los históricos sin versión permanecen consultables. Ni estos ni las operaciones V1
+adquieren automáticamente las garantías físicas V2.
+
 ## Catálogos administrativos
 
 - `/roles`, `/usuarios`, `/operadores`, `/clientes`, `/trailers`, `/cajas`: `POST`, `GET` listado, `GET /{id}`, `PUT /{id}` y `DELETE /{id}`.
@@ -769,7 +818,16 @@ La casilla de compilación/pruebas solo puede marcarse cuando esa validación fu
 
 # Roadmap
 
-No se encontró un roadmap formal ni datos suficientes para inventar sprints, fechas, responsables o estados. Las entradas deben agregarse únicamente cuando hayan sido definidas y aprobadas.
+## Restauración de respaldos · K04 abierto para producción
+
+El recorrido experimental I.3 quedó validado en laboratorio. Antes de autorizar producción quedan pendientes los siguientes controles.
+
+- Custodiar, rotar y recuperar las claves dedicadas de evidencia y huellas, conservando las generaciones históricas necesarias para verificar el expediente.
+- Distribuir y conservar políticas aprobadas fuera del paquete, con perfil, binario, CA, identidad esperada del destino y límites versionados.
+- Definir la recuperación operativa si se pierde la evidencia de T3 durante la ventana de incertidumbre entre el commit físico y la persistencia confirmada de T4. Mantener el bloqueo y exigir revisión sin reintentos.
+- Aprovisionar y verificar un destino independiente, vacío y de privilegios mínimos con TLS y reservas exclusivas. Definir su ciclo de vida y la gestión de fallos de limpieza.
+- Autorizar expresamente la activación, el despacho y la supervisión en producción. El despacho local en memoria no constituye una cola durable.
+- Investigar las intermitencias H51, H72 y H73 si reaparecen, conservando las comprobaciones de identidad, los límites y el diagnóstico sanitizado.
 
 ## Plantilla de sprint
 
@@ -800,6 +858,11 @@ No se encontró un roadmap formal ni datos suficientes para inventar sprints, fe
 # Changelog IA
 
 Registra cada intervención futura que produzca cambios materiales. No sustituye al historial de Git ni debe incluir secretos, razonamiento privado o afirmaciones no verificadas.
+
+## 2026-12-31 — 3.I.4 · Consolidación de restauración aislada
+
+- Codex consolidó el contrato de API, las fronteras T0–T4, el historial de validación y el trabajo pendiente de K04.
+- La evidencia de ejecución corresponde a la regresión y aceptación comunicadas por el responsable del proyecto. I.4 se limitó a documentación e inventario, sin nueva ejecución.
 
 ## 2026-08-08 — Recorrido administrativo funcional de respaldos
 
@@ -903,6 +966,15 @@ Esta sección está preparada para registrar cambios importantes. Cada entrada f
 - **Validación:** comprobaciones realizadas y resultado.
 - **Riesgos/pendientes:** seguimiento necesario.
 ```
+
+## 2026-12-31 — Bloques 2 y 3 hasta I.4 · Restauración aislada
+
+- **Objetivo.** Validar desde Administración → Respaldos una restauración física controlada sobre PostgreSQL 16 separado, con admisión V2 auténtica y consulta posterior.
+- **Alcance.** Generación y formato del respaldo, evidencia de auditoría, coordinador T0–T4, materiales sellados, escritor TLS, API, interfaz y laboratorio local. Los binarios de Cloudflare R2 quedan fuera.
+- **Regresión final comunicada.** 39 archivos de pruebas, 1.752 aprobadas, 0 fallidas, 0 omitidas, 169 advertencias y 465,03 segundos.
+- **Aceptación I.3.** Se rechazaron contraseña y frase incorrectas. La ejecución desde la interfaz terminó en FINALIZADA / VERIFICADA. La recarga conservó el resultado y la acción Restaurar desapareció al ocuparse el destino. Se confirmó la separación física de los clústeres y se compararon independientemente 27 tablas y 26 secuencias en cada extremo, con cero diferencias de contenido y estados de secuencia.
+- **Intermitencias.** En regresiones previas fallaron H51 `test_H51_uncertainty[before_commit]` durante RESERVATION antes de llegar al commit, H72 `test_H72_rollback[SEQUENCES]` y H73 `test_H73_terminate[post]`. Ninguno falló en la última regresión. El diagnóstico conserva los controles originales. No se demostró la causa raíz de cada caso ni una causa común.
+- **Seguimiento.** K04 sigue abierto para producción. La aceptación del laboratorio no autoriza un despliegue productivo.
 
 ## 2026-08-03 — Creación del contexto técnico para IA
 

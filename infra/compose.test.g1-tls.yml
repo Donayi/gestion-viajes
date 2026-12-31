@@ -1,0 +1,77 @@
+# Complemento exclusivo de compose.test.yml, perfil restore.
+name: gestion_viajes_tests
+
+services:
+  db_test:
+    pull_policy: never
+
+  db_restore_test:
+    pull_policy: never
+    tmpfs:
+      - /run/g1-private:mode=0700,size=2m
+    volumes:
+      - g1-public-ca:/run/g1-public
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        cd /run/g1-private
+        openssl req -new -x509 -newkey rsa:3072 -nodes -sha256 -days 1 \
+          -subj '/CN=DAFREQ G1 disposable test CA' \
+          -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+          -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+          -keyout ca.key -out ca.crt
+        openssl req -new -newkey rsa:3072 -nodes -sha256 \
+          -subj '/CN=db_restore_test' -keyout server.key -out server.csr
+        printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
+          'keyUsage=critical,digitalSignature,keyEncipherment' \
+          'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:db_restore_test' > server.ext
+        openssl x509 -req -sha256 -days 1 -in server.csr -extfile server.ext \
+          -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt
+        rm -f ca.key
+        openssl verify -CAfile ca.crt -purpose sslserver -verify_hostname db_restore_test server.crt
+        install -m 0444 ca.crt /run/g1-public/ca.crt
+        printf '%s\n' 'local all all trust' 'hostnossl all all all reject' \
+          'hostssl all all all scram-sha-256' > pg_hba.conf
+        chmod 0600 server.key
+        chown postgres:postgres . server.key server.crt pg_hba.conf
+        cd /
+        umask 022
+        exec docker-entrypoint.sh postgres \
+          -c ssl=on -c ssl_min_protocol_version=TLSv1.2 \
+          -c ssl_cert_file=/run/g1-private/server.crt \
+          -c ssl_key_file=/run/g1-private/server.key \
+          -c hba_file=/run/g1-private/pg_hba.conf
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          export PGHOST=db_restore_test PGHOSTADDR=127.0.0.1 PGCONNECT_TIMEOUT=2
+          export PGUSER="$$POSTGRES_USER" PGDATABASE="$$POSTGRES_DB" PGPASSWORD="$$POSTGRES_PASSWORD"
+          export PGGSSENCMODE=disable PGSSLROOTCERT=/run/g1-public/ca.crt
+          result=$$(PGSSLMODE=verify-full psql -XwAt -v ON_ERROR_STOP=1 \
+            -c 'SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()') || exit 1
+          [ "$$result" = t ] || exit 1
+          if PGSSLMODE=disable psql -XwAt -c 'SELECT 1' >/dev/null 2>&1; then exit 1; fi
+      interval: 3s
+      timeout: 6s
+      retries: 20
+
+  tests:
+    pull_policy: never
+    environment:
+      G1_TLS_CA: /run/g1-public/ca.crt
+      G1_DOCKER_ONLY: "0"
+    depends_on:
+      db_restore_test:
+        condition: service_healthy
+    volumes:
+      - g1-public-ca:/run/g1-public:ro
+
+volumes:
+  g1-public-ca:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0755,nosuid,nodev,noexec"

@@ -1,6 +1,6 @@
 """Explicit PostgreSQL coordinator, not automatic instrumentation.
 
-Success never commits or rolls back. The caller commits ONLY after success().
+success() and control_outcome() flush only. The caller owns the root commit.
 On a known pre-commit failure the caller explicitly invokes rollback_business()
 before failure(). A commit with uncertain network outcome must be reconciled;
 never automatically call failure() for it. SQL atomicity excludes external effects.
@@ -8,6 +8,7 @@ No Session listeners, commit interception or global Session configuration.
 """
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
@@ -69,8 +70,16 @@ def _copy_context(context):
         raise AuditPayloadError() from exc
 
 
-def _create(session, event):
+def _create(session, event, admission_id=None, claim_event_id=None, authorization_id=None, terminal_id=None):
     try:
+        if terminal_id is not None:
+            return crud_bitacora.create_bitacora_evento(session, event, terminal_id=terminal_id)
+        if authorization_id is not None:
+            return crud_bitacora.create_bitacora_evento(session, event, authorization_id=authorization_id)
+        if claim_event_id is not None:
+            return crud_bitacora.create_bitacora_evento(session, event, claim_event_id=claim_event_id)
+        if admission_id is not None:
+            return crud_bitacora.create_bitacora_evento(session, event, admission_id=admission_id)
         return crud_bitacora.create_bitacora_evento(session, event)
     except Exception as exc:
         # flush also processes BUSINESS changes. Classify only a named audit constraint.
@@ -255,6 +264,50 @@ class AuditedOperation:
         return False
 
     def success(self, **event_data):
+        return self._record("EXITOSO", event_data)
+
+    def control_outcome(self, *, resultado: str, error_codigo: str, evaluated_at=None, **event_data):
+        """Persist a failed outcome or denied attempt in a valid control transaction.
+
+        Never use this to commit a failed business mutation. For rolled-back
+        business work use failure() or record_rejected() as before.
+        """
+        if resultado not in ("FALLIDO", "RECHAZADO") or not isinstance(error_codigo, str) or not error_codigo.strip():
+            raise AuditPayloadError()
+        if evaluated_at is not None:
+            if resultado != "RECHAZADO" or not isinstance(evaluated_at, datetime) or evaluated_at.tzinfo is None:
+                raise AuditPayloadError()
+            try:
+                offset = evaluated_at.utcoffset()
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise AuditPayloadError() from exc
+            if offset is None:
+                raise AuditPayloadError()
+        return self._record(resultado, dict(event_data, error_codigo=error_codigo), evaluated_at)
+
+    def restore_admitted_v2(self, *, admission_id: UUID, occurred: datetime, **event_data):
+        if not isinstance(admission_id, UUID) or admission_id.version != 4 or occurred is None:
+            raise AuditPayloadError()
+        return self._record("EXITOSO", event_data, occurred, admission_id=admission_id)
+
+    def restore_claimed_v2(self, *, claim_event_id: UUID, occurred: datetime, **event_data):
+        if not isinstance(claim_event_id, UUID) or claim_event_id.version != 4 or occurred is None:
+            raise AuditPayloadError()
+        return self._record("EXITOSO", event_data, occurred, claim_event_id=claim_event_id)
+
+    def restore_authorized_v2(self, *, authorization_id: UUID, occurred: datetime, **event_data):
+        if not isinstance(authorization_id, UUID) or authorization_id.version != 4 or occurred is None:
+            raise AuditPayloadError()
+        return self._record("EXITOSO", event_data, occurred, authorization_id=authorization_id)
+
+    def restore_terminal_v2(self, *, terminal_id: UUID, occurred: datetime, error_codigo, **event_data):
+        if not isinstance(terminal_id, UUID) or terminal_id.version != 4 or occurred is None:
+            raise AuditPayloadError()
+        return self._record("FALLIDO" if error_codigo else "EXITOSO",
+                            dict(event_data, error_codigo=error_codigo), occurred, terminal_id=terminal_id)
+
+    def _record(self, outcome, event_data, evaluated_at=None, *, admission_id=None, claim_event_id=None,
+                authorization_id=None, terminal_id=None):
         if (
             self.attempted or self.rolled_back or not self.session.is_active
             or self.session.in_nested_transaction()
@@ -265,8 +318,22 @@ class AuditedOperation:
         if not self.enabled:
             self.completed = True
             return AuditResult(None, True, False)
-        event = self.engine._event(self.context, resultado="EXITOSO", **event_data)
-        created = _create(self.session, event)
+        event = self.engine._event(self.context, resultado=outcome, **event_data)
+        if evaluated_at is not None:
+            try:
+                event.ocurrido_at = evaluated_at
+            except (ValidationError, TypeError, ValueError) as exc:
+                raise AuditPayloadError() from exc
+        if terminal_id is not None:
+            created = _create(self.session, event, terminal_id=terminal_id)
+        elif authorization_id is not None:
+            created = _create(self.session, event, authorization_id=authorization_id)
+        elif claim_event_id is not None:
+            created = _create(self.session, event, claim_event_id=claim_event_id)
+        elif admission_id is None:
+            created = _create(self.session, event)
+        else:
+            created = _create(self.session, event, admission_id=admission_id)
         self.completed = True
         return AuditResult(created.id_evento, False, False)
 

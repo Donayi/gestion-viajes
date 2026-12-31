@@ -18,8 +18,11 @@ import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Iterator
 
+from app.services import restore_extract
+from app.services.restore_materials import Material, require
 from app.services.backup_package import (
     DATABASE_DUMP_PATH,
     RESTORE_LIST_PATH,
@@ -294,8 +297,16 @@ def _materialize_payload(
     return dump_path, restore_list_path
 
 
-def _run_pg_restore_list(executable: str, dump_path: Path, *, timeout_seconds: int) -> str:
+def _run_pg_restore_list(executable: str, dump_path: Path, *, timeout_seconds: int,
+                         sealed_tool: Material | None = None, dump_fd: int | None = None) -> str:
     try:
+        if sealed_tool is not None or dump_fd is not None:
+            require(sealed_tool is not None and dump_fd is not None and executable == str(sealed_tool.path))
+            with restore_extract.pg_restore_output(
+                sealed_tool, ["--list", dump_path], (dump_fd,), monotonic() + timeout_seconds,
+                restore_extract.MAX_TOC, direct=True,
+            ) as lines:
+                return b"".join(lines).decode("utf-8")
         completed = subprocess.run(
             [executable, "--list", str(dump_path)],
             capture_output=True,
