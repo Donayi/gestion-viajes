@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     backup_max_package_entries: int = Field(default=16, gt=0)
     backup_stream_chunk_bytes: int = Field(default=1024 * 1024, gt=0)
     restore_recovery_enabled: bool = False
+    restore_coordinator_enabled: bool = False
     restore_recovery_database_url: SecretStr | None = None
     restore_recovery_expected_host: str = ""
     restore_recovery_expected_port: int = Field(default=5432, ge=1, le=65535)

@@ -69,4 +69,5 @@ backend/.env.*
 *.tar.gz
 *.zip
 *_backup_*
+!backend/tests/test_backup_format_persistence.py
 _resguardo_no_deploy/

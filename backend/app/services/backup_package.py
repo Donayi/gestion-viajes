@@ -22,6 +22,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Mapping, Sequence
 from uuid import UUID, uuid4
 
+from app.core.backup_format import PACKAGE_FORMAT_VERSION, supported_format_version
+
 
 MANIFEST_PATH = "manifest.json"
 DATABASE_DUMP_PATH = "database/database.dump"
@@ -32,7 +34,6 @@ PACKAGE_ENTRIES = frozenset(
 )
 CHECKSUMMED_ENTRIES = (DATABASE_DUMP_PATH, RESTORE_LIST_PATH, MANIFEST_PATH)
 PACKAGE_FORMAT = "dafreq-backup"
-PACKAGE_FORMAT_VERSION = 1
 POSTGRESQL_SERVER_MAJOR = 16
 DATABASE_DUMP_FORMAT = "custom"
 DATABASE_ENCODING = "UTF8"
@@ -451,7 +452,7 @@ def _validate_manifest(manifest: Any, *, package_size: int) -> UUID:
     )
     if manifest["format"] != PACKAGE_FORMAT:
         raise BackupPackageValidationError(UNSUPPORTED_FORMAT, "Formato de paquete incompatible")
-    if type(manifest["format_version"]) is not int or manifest["format_version"] != 1:
+    if not supported_format_version(manifest["format_version"]):
         raise BackupPackageValidationError(
             UNSUPPORTED_FORMAT_VERSION, "Version de formato incompatible"
         )

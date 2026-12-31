@@ -1,4 +1,5 @@
 from enum import StrEnum
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr
@@ -6,6 +7,71 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr
 
 class RespaldoContract(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+HuellaInterna = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+CodigoInterno = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9_]{0,99}$")]
+
+
+TERMINALES_RESTAURACION = {
+    "VERIFICADA": ("EXITOSA", None),
+    "REVERTIDA": ("FALLIDA_SIN_CAMBIOS", "RESTORE_ROLLED_BACK"),
+    "APLICADA_NO_VERIFICADA": ("FALLIDA_CRITICA", "RESTORE_VERIFICATION_FAILED"),
+    "INDETERMINADA": ("INTERRUMPIDA", "RESTORE_OUTCOME_UNKNOWN"),
+}
+
+
+class ResultadoRestauracionInterno(RespaldoContract):
+    """Documento JSONB privado. Nunca usar como modelo de respuesta HTTP."""
+    version: Literal[1] = 1
+    modo: Literal["AISLADA"] = "AISLADA"
+    id_confirmacion: UUID
+    correlation_id: UUID
+    huella_solicitud: HuellaInterna
+    huella_respaldo: HuellaInterna
+    huella_configuracion: HuellaInterna
+    id_evento_admision: UUID
+    id_evento_inicio: UUID | None = None
+    id_evento_resultado: UUID | None = None
+    fase_coordinador: Literal["ADMITIDA", "RECLAMADA", "FINALIZADA"] = "ADMITIDA"
+    resultado_ejecutor: Literal[
+        "VERIFICADA", "REVERTIDA", "APLICADA_NO_VERIFICADA", "INDETERMINADA"
+    ] | None = None
+    origen_resultado: Literal["EJECUTOR", "COORDINADOR", "RECONCILIACION"] | None = None
+    error_codigo: CodigoInterno | None = None
+    cleanup_codes: list[CodigoInterno] = Field(default_factory=list)
+    requiere_revision: bool = Field(strict=True)
+    motivo_revision: CodigoInterno | None = None
+    reintento_automatico: Literal[False] = False
+
+    @classmethod
+    def cierre_seguro(cls, op) -> bool:
+        """Validar el documento persistido sin completar ausencias con defaults."""
+        raw = op.resultado_json
+        if (not isinstance(raw, dict) or raw.keys() != cls.model_fields.keys()
+                or type(raw["version"]) is not int or raw["reintento_automatico"] is not False):
+            return False
+        try:
+            doc = cls.model_validate(raw)
+        except ValueError:
+            return False
+        if doc.model_dump(mode="json") != raw or doc.resultado_ejecutor not in ("VERIFICADA", "REVERTIDA"):
+            return False
+        estado, _ = TERMINALES_RESTAURACION[doc.resultado_ejecutor]
+        # El código del ejecutor difiere del código de auditoría de la reversión.
+        codigo = "PG_RESTORE_FAILED" if doc.resultado_ejecutor == "REVERTIDA" else None
+        refs = {doc.id_evento_admision, doc.id_evento_inicio, doc.id_evento_resultado}
+        return (
+            doc.fase_coordinador == "FINALIZADA" and doc.origen_resultado == "EJECUTOR"
+            and op.id_respaldo is not None and op.estado == op.resultado_restauracion == estado
+            and op.error_codigo == doc.error_codigo == codigo
+            and op.started_at is not None and op.completed_at is not None
+            and op.created_at <= op.started_at <= op.completed_at
+            and doc.correlation_id == op.correlation_id and doc.correlation_id.int != 0
+            and doc.id_confirmacion == doc.correlation_id
+            and len(refs) == 3 and all(ref and ref.int for ref in refs)
+            and not doc.requiere_revision and doc.motivo_revision is None and not doc.cleanup_codes
+        )
 
 
 class OrigenRespaldo(StrEnum):

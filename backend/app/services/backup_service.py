@@ -20,6 +20,7 @@ from sqlalchemy import Engine, text
 from sqlalchemy.engine import Connection, URL, make_url
 from sqlalchemy.orm import Session
 
+from app.core.backup_format import supported_format_version
 from app.core.config import settings
 from app.crud.crud_respaldos import create_respaldo, update_respaldo
 from app.db.database import engine
@@ -28,8 +29,8 @@ from app.services.backup_package import (
     PackageValidationLimits,
     create_backup_package,
     generate_backup_filename,
-    read_backup_manifest,
     sha256_file,
+    validate_backup_package,
 )
 
 
@@ -567,28 +568,19 @@ def generate_logical_backup(
             tables=table_counts,
             limits=_package_limits(config),
         )
-        manifest = read_backup_manifest(package_path, limits=_package_limits(config))
+        validated = validate_backup_package(package_path, limits=_package_limits(config))
+        manifest = validated.manifest
+        if (not validated.valid or validated.backup_id != backup_id or not isinstance(manifest, dict)
+                or not supported_format_version(manifest.get("format_version"))
+                or not supported_format_version(validated.format_version)
+                or validated.format_version != manifest["format_version"]):
+            raise BackupPackageError("Identidad o versión de paquete incompatible")
         package_hash = sha256_file(
             package_path, chunk_size=config.backup_stream_chunk_bytes
         )
+        if package_hash != validated.package_sha256 or package_path.stat().st_size != validated.package_size_bytes:
+            raise BackupPackageError("El paquete cambió después de validarse")
         total_rows = sum(item["row_count"] for item in table_counts)
-        update_respaldo(
-            db,
-            respaldo,
-            estado="DISPONIBLE",
-            sha256=package_hash,
-            size_bytes=package_path.stat().st_size,
-            table_count=len(table_counts),
-            row_count=total_rows,
-            manifest_json=manifest,
-            postgres_version=postgres_server_version,
-            application_version=application_version,
-            completed_at=datetime.now().astimezone(),
-            validated_at=datetime.now().astimezone(),
-            error_codigo=None,
-            error_detalle=None,
-        )
-        return BackupGenerationResult(backup_id, package_path, package_hash, manifest)
     except BackupGenerationError as error:
         _mark_failed(db, respaldo, error)
         raise
@@ -604,6 +596,30 @@ def generate_logical_backup(
         error = BackupGenerationError(BACKUP_INTERNAL_ERROR, "Error interno del respaldo")
         _mark_failed(db, respaldo, error)
         raise error from exc
+    else:
+        # Un fallo de confirmación o lectura posterior no debe sobrescribir con
+        # FALLIDO una publicación que PostgreSQL pudo haber confirmado.
+        try:
+            update_respaldo(
+                db,
+                respaldo,
+                estado="DISPONIBLE",
+                format_version=manifest["format_version"],
+                sha256=package_hash,
+                size_bytes=validated.package_size_bytes,
+                table_count=len(table_counts),
+                row_count=total_rows,
+                manifest_json=manifest,
+                postgres_version=postgres_server_version,
+                application_version=application_version,
+                completed_at=datetime.now().astimezone(),
+                validated_at=datetime.now().astimezone(),
+                error_codigo=None,
+                error_detalle=None,
+            )
+        except Exception:
+            raise BackupGenerationError(BACKUP_INTERNAL_ERROR, "Error interno del respaldo") from None
+        return BackupGenerationResult(backup_id, package_path, package_hash, manifest)
     finally:
         try:
             if connection is not None:

@@ -1,0 +1,45 @@
+# Usar al final de compose.test.yml + compose.test.g1-tls.yml, proyecto independiente.
+services:
+  db_test:
+    container_name: dafreq_i3_source
+    environment:
+      POSTGRES_PASSWORD: ${I3_SOURCE:?}
+  db_restore_test:
+    environment:
+      POSTGRES_PASSWORD: ${I3_TARGET:?}
+  tests:
+    image: gestion_viajes_tests-tests:latest
+    container_name: dafreq_i3_api
+    working_dir: /tmp
+    volumes: !override
+      - ../backend/app:/app/app:ro
+      - ../backend/local_restore.py:/app/local_restore.py:ro
+      - g1-public-ca:/run/g1-public:ro
+    tmpfs:
+      - /var/lib/dafreq-backups:mode=0700,size=128m
+    ports:
+      - "127.0.0.1:8103:8000"
+    command: ["python", "-B", "-m", "local_restore"]
+    environment:
+      I3_SOURCE: ${I3_SOURCE:?}
+      I3_TARGET: ${I3_TARGET:?}
+      I3_ADMIN: ${I3_ADMIN:?}
+      DATABASE_URL: ""
+      TEST_DATABASE_URL: ""
+      SECRET_KEY: ""
+      CORS_ALLOWED_ORIGINS: '["http://127.0.0.1:3103"]'
+      BACKUP_ENABLED: "false"
+      BACKUP_DAILY_ENABLED: "false"
+      AUDIT_ENABLED: "true"
+      RUN_I3_LOCAL: ${RUN_I3_LOCAL:-0}
+      RUN_I2_API: "1"
+      RUN_I1_COORDINATOR: "1"
+      RUN_H82_RECONCILIATION: "1"
+      RUN_H81_CLOSURE: "1"
+      RUN_H72_WRITER: "1"
+      RUN_H71_T2: "1"
+      RUN_H66_PLAN: "1"
+      RUN_H65_T1: "1"
+      RUN_H63_T0: "1"
+      RUN_H51_WRITER: "1"
+      RUN_G1_WRITER: "1"
